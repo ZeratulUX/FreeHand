@@ -75,7 +75,7 @@ PAGE_COMMANDS = ("new", "model", "effort", "diff", "undo", "rewind", "context", 
                  "skills", "login", "settings", "help", "pin", "archive")
 SETTINGS = {"show_thinking": (None, "titles", "full", "off"), "web_theme": (None, "system", "light", "dark"),
             "notify": (None, "bell", "system", "off"), "progress_updates": (None, False, True),
-            "next_question": (None, False, True)}
+            "next_question": (None, False, True), "lab_efficiency": (None, False, True)}
 KEYS = {name: (f"{spec['label']} API key", spec["provider"], spec["api_key_env"])
         for name, spec in session.SERVICES.items() if spec.get("api_key_env")}
 
@@ -542,7 +542,8 @@ class Hub:
                 "gateway": bool(s.get("gateway")), "api_base": s.get("api_base"),
                 "connection_name": (s.get("connections", {}).get(s.get("active_connection")) or {}).get("name"),
                 "connection_credential": connections.credential(s),
-                "values": {k: s.get(k) for k in SETTINGS},
+                "values": {**{k: s.get(k) for k in SETTINGS},
+                           "lab_efficiency": s.get("lab_efficiency", os.environ.get("FREEHAND_LAB") == "1")},
                 "mcp": [{"name": n, "target": mcp.describe(spec), "kind": "url" if spec.get("url") else "command"}
                         for n, spec in mcp.servers(s).items()],
                 "skills": session.skills(cwd or auth.home(), project=cwd is not None and session.trust(cwd) is True),
@@ -1145,15 +1146,10 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["api", "settings"]:
             key, value = str(data.get("key")), data.get("value")
             if (key not in SETTINGS or value not in SETTINGS[key]
-                    or (key in ("progress_updates", "next_question")
+                    or (key in ("progress_updates", "next_question", "lab_efficiency")
                         and value is not None and type(value) is not bool)):
                 raise ApiError(400, f"{key} cannot be set to that here.")
-            if value is None:
-                kept = session.read_settings()
-                kept.pop(key, None)
-                session.write_settings(kept)
-            else:
-                session.save_setting(key, value)
+            session.save_setting(key, value)
             return hub.settings(hub.location(data))
         if parts == ["api", "login"]:
             if data.get("service") == "chatgpt":

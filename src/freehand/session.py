@@ -299,11 +299,20 @@ def model_changes(config: dict[str, Any], model: str) -> dict[str, Any]:
 
 
 def save_setting(key: str, value: Any) -> None:
-    """Set one key. Raises SettingsError rather than replace a file it could not read."""
+    """Set or reset one preference without overwriting other settings."""
     with _settings_lock():
         data = read_settings()
-        data[key] = value
-        sync_connection(data)
+        if value is None:
+            data.pop(key, None)
+        else:
+            data[key] = value
+            if key in CONNECTION_SETTINGS:
+                sync_connection(data)
+        if key == "lab_efficiency":
+            try:
+                efficiency.validate_config(data, active=os.environ.get("FREEHAND_LAB") == "1")
+            except ValueError as exc:
+                raise SettingsError(str(exc)) from None
         write_settings(data)
 
 

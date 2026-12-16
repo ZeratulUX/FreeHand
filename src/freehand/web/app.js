@@ -2691,7 +2691,8 @@ function drawLab(lab) {
     const goal = lab.mode === "auto" && target ? ` · auto target ${target}` : "";
     const review = lab.standards === "passed" && lab.spec === "passed" ? "Review passed"
       : [lab.standards, lab.spec].includes("changes needed") ? "Review needs changes" : "Review pending";
-    $("lab-count").textContent = `Lab · ${lab.used}/${lab.limit} calls · ${lab.remaining} left${goal} · ${review}`;
+    $("lab-count").textContent = `Efficiency · ${lab.used}/${lab.limit} calls · `
+      + `${lab.remaining} left${goal} · ${review}`;
     const numbers = lab.usage_reports
       ? `${lab.new_input.toLocaleString()} new input · ${lab.cached.toLocaleString()} cached · `
         + `${lab.output.toLocaleString()} output tokens`
@@ -5894,6 +5895,19 @@ async function openSettings(tab = null, adding = null) {
           restart: "Restart the local service to use next-question suggestions. Reloading the window only refreshes "
             + "the interface.",
         });
+        if (typeof v.lab_efficiency === "boolean") {
+          const efficiency = toggle(v.lab_efficiency, async (on) => {
+            efficiency.disabled = true;
+            if (!await set("lab_efficiency", on)) {
+              efficiency.setAttribute("aria-checked", String(!on));
+              efficiency.disabled = false;
+            }
+          });
+          efficiency.setAttribute("aria-label", "Task efficiency for new conversations");
+          pane.append(card("Task efficiency",
+            "New conversations only. Counts model calls, caps them at 60, and summarizes older context when needed.",
+            efficiency));
+        }
         const editors = el("select");
         for (const [value, name] of [["code", "VS Code"], ["cursor", "Cursor"], ["windsurf", "Windsurf"],
           ["zed", "Zed"]]) {

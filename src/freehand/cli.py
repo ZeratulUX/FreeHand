@@ -15,7 +15,7 @@ from typing import Any
 
 from freehand import __version__
 from freehand.runtime import agent as runtime
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, efficiency, providers
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DIST = "freehand-ai"                 # the distribution name; the command and the package are called freehand
@@ -1201,6 +1201,10 @@ def main(argv: list[str] | None = None) -> int:
             print("FreeHand Lab requires a separate FREEHAND_HOME; the standard profile was not opened.",
                   file=sys.stderr)
             return 2
+        inherited = os.environ.get(efficiency.LINK_ENV)
+        if inherited and not Path(inherited).resolve().is_relative_to(Path(home).resolve()):
+            # An isolated launch can be started from a tool in a normal Freehand session.
+            os.environ.pop(efficiency.LINK_ENV)
     if sys.platform == "win32" and not any(a in ("-h", "--help", "--version") for a in raw):
         print(
             "Freehand does not run natively on Windows yet (it requires POSIX bash).\n"

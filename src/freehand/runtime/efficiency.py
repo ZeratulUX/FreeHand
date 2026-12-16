@@ -31,10 +31,10 @@ class BudgetReached(Exception):
 def validate_config(config: dict[str, Any], *, active: bool) -> None:
     if "lab_efficiency" in config and type(config["lab_efficiency"]) is not bool:
         raise ValueError("lab_efficiency must be true or false")
-    if (active or config.get("lab_efficiency")) and "tool_output_max_chars" in config:
+    if config.get("lab_efficiency", active) and "tool_output_max_chars" in config:
         cap = config["tool_output_max_chars"]
         if type(cap) is not int or cap < 512:
-            raise ValueError("tool_output_max_chars must be an integer of at least 512 in Lab")
+            raise ValueError("tool_output_max_chars must be an integer of at least 512 with task efficiency")
 
 
 def initial_target(task: str) -> int:

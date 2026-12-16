@@ -84,3 +84,32 @@ prints a readiness report and exits (the isolated daemon can be left to idle, e.
    and distinguish reported usage from billing. Export aggregates only, not prompts, tokens of access or traces.
 4. Report paired deltas and the sample size, including regression cases. Check correctness and coverage before
    interpreting a reduction as a win. No live benchmark or target percentage is part of this experiment delivery.
+
+## Compatible Freehand build (for a later, manual update)
+
+Run `npm run app:compatible` in `desktop/` on Apple Silicon with the same prerequisites as `app:lab`.
+It creates `desktop/dist/compatible/mac-arm64/Freehand.app` with the official identity
+`com.microsoft.freehand` and a bundled CLI. This is a custom, ad-hoc build: no Developer ID, notarization,
+publishing, or official release updater. The separate `app:lab` build still uses its isolated identity and profile.
+Do not open the compatible build against the working profile or replace the installed Freehand during development.
+
+For a smoke test, set `FREEHAND_DESKTOP_SMOKE=1` and an explicit, separate `FREEHAND_HOME` containing only
+synthetic data; the smoke window also uses a temporary Electron profile. Default authentication and workbench
+access controls are unchanged. The normal desktop path uses the standard Electron profile and the same Freehand
+home as the CLI (normally `~/.freehand`). It opens that profile in place, with no import, copying or re-sign-in step
+introduced by this build. The normal daemon handoff defers the service replacement until an older daemon is idle.
+
+**Settings → General → Task efficiency** (or `"lab_efficiency": true` in Freehand's `config.json`) opts new
+conversations in, not existing ones. It is off by default outside Lab. Use the existing profile's personal `AGENTS.md`
+as-is, or deliberately apply the short template after review; this build never replaces personal instructions.
+Efficiency changes neither the account nor the connection for a new conversation. It may make a separate model call
+to compact older context when needed. To roll back, turn the setting off or remove `lab_efficiency` from the profile
+config to restore the default. Existing conversations keep the mode they were created with; a fresh conversation
+uses the current default. Nothing requires migrating existing sessions. Do not delete ledgers or edit a running
+session to turn efficiency off. Compaction's full prior transcript is kept in the session's logs.
+
+Only after Dot's review, arrange the manual app replacement with the Freehand user once work is idle. Keep the
+previous app available for binary rollback; this does not undo conversations written after the switch. If reverting,
+turn off efficiency for new sessions first and retain the profile and all conversation data. Compatibility with an
+active real profile, macOS signing/notarization and the actual install or rollback of the application are not implied
+by synthetic smoke tests.

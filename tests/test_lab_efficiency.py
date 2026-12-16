@@ -177,6 +177,19 @@ def test_lab_entry_point_rejects_standard_profile(tmp_path, monkeypatch, capsys)
     assert "requires a separate FREEHAND_HOME" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("same_profile", [False, True])
+def test_lab_cli_only_inherits_a_ledger_in_its_profile(isolated_home, tmp_path, monkeypatch, same_profile):
+    from freehand.cli import main
+    path = (isolated_home if same_profile else tmp_path) / "task.json"
+    monkeypatch.setenv("FREEHAND_LAB", "1")
+    monkeypatch.setenv(efficiency.LINK_ENV, str(path))
+    with pytest.raises(SystemExit) as exit:
+        main(["--version"])
+    assert exit.value.code == 0
+    assert os.environ.get(efficiency.LINK_ENV) == (str(path) if same_profile else None)
+    assert not path.exists()
+
+
 @pytest.fixture
 def chrome_page(chrome_binary):
     page = CDPPage(chrome_binary)
@@ -236,3 +249,56 @@ def test_lab_browser_live_counter_and_manual_limit(tmp_path, isolated_home, chro
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+
+
+def test_normal_web_gui_can_opt_in_and_back_out(tmp_path, chrome_page):
+    fake = FakeResponses([[say("Normal reply")], [say("Efficiency reply")], [say("Restored reply")]])
+    session.write_settings({"api_base": fake.url, "model": "fixture-model", "auth": "none", "session_titles": "off"})
+    session.set_trust(tmp_path, False)
+    env = dict(os.environ)
+    env.pop("FREEHAND_LAB", None)
+    with subprocess.Popen([sys.executable, "-m", "freehand", "web", "--json"], cwd=tmp_path, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as proc:
+        try:
+            chrome_page.navigate(json.loads(proc.stdout.readline())["url"])
+            chrome_page.wait_for("Boolean(view.overview?.ready)")
+
+            def reply(text, answer):
+                _type(chrome_page, text)
+                _press(chrome_page, "Enter", 13)
+                chrome_page.wait_for(f"!view.state?.busy && log.textContent.includes({json.dumps(answer)})")
+
+            def set_efficiency(on):
+                chrome_page.eval("void openSettings('defaults')")
+                selector = 'button[aria-label="Task efficiency for new conversations"]'
+                button = f"document.querySelector({json.dumps(selector)})"
+                before = json.dumps(str(not on).lower())
+                after = json.dumps(str(on).lower())
+                chrome_page.wait_for(f"{button}?.getAttribute('aria-checked') === {before}")
+                chrome_page.eval(f"{button}.click()")
+                chrome_page.wait_for(f"{button}?.getAttribute('aria-checked') === {after} && !{button}.disabled")
+                chrome_page.eval('document.querySelector(".settings-close").click()')
+
+            reply("Existing normal task", "Normal reply")
+            old = chrome_page.eval("view.session")
+            assert chrome_page.eval("document.querySelector('#lab-budget').hidden")
+            set_efficiency(True)
+            chrome_page.eval("clearSession()")
+            reply("New efficient task", "Efficiency reply")
+            assert chrome_page.eval("view.session") != old
+            chrome_page.wait_for("document.querySelector('#lab-count').textContent.includes('1/60')")
+            set_efficiency(False)
+            assert not chrome_page.eval("document.querySelector('#lab-budget').hidden")
+            chrome_page.eval("clearSession()")
+            reply("New normal task", "Restored reply")
+            assert chrome_page.eval("document.querySelector('#lab-budget').hidden")
+            assert len(fake.requests) == 3
+            assert not chrome_page.exceptions
+        finally:
+            fake.close()
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGINT)
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()

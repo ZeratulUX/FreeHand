@@ -534,6 +534,47 @@ def test_a_message_carries_images_and_thinking_comes_back_with_the_history(proje
         srv.close()
 
 
+def test_efficiency_is_an_opt_in_default_and_does_not_migrate_existing_sessions(client):
+    connection = {"api_base": "http://127.0.0.1:1/v1", "auth": "none", "model": "fixture-model"}
+    settings = {**connection, "web_theme": "dark", "active_connection": "fixture",
+                "connections": {"fixture": {"name": "Existing connection", "config": connection}}}
+    session.write_settings(settings)
+    session.set_trust(client.hub.cwd, False)
+    settings = session.read_settings()
+    old = session.create(client.hub.cwd, interactive=True, project=False)
+    original = (old / "config.json").read_bytes()
+    home_instructions = session.settings_path().with_name("AGENTS.md")
+    home_instructions.write_text("Synthetic personal instructions.\n", encoding="utf-8")
+    assert client.request("/api/settings")[1]["values"]["lab_efficiency"] is False
+    toggle = {"key": "lab_efficiency", "value": True}
+    assert client.request("/api/settings", toggle, token=False)[0] in (401, 403)
+    assert client.request("/api/settings", {**toggle, "value": 1})[0] == 400
+    assert client.request("/api/settings", toggle)[1]["values"]["lab_efficiency"] is True
+    enabled = client.request("/api/sessions", {})[1]["id"]
+    current = client.hub.controller(enabled).agent
+    assert current.lab and current.cfg["auth"] == "none" and current.cfg["api_base"] == settings["api_base"]
+    assert current.cfg["model"] == settings["model"]
+    assert session.user_file() == home_instructions
+    assert "Synthetic personal instructions." in session.context_block(client.hub.cwd, project=False)
+    assert client.hub.controller(old.name).agent.lab is None
+    assert (old / "config.json").read_bytes() == original
+
+    assert client.request("/api/settings", {**toggle, "value": False})[1]["values"]["lab_efficiency"] is False
+    blank = client.request("/api/sessions", {})[1]["id"]
+    assert client.hub.controller(blank).agent.lab is None
+    assert client.hub.controller(enabled).agent.lab.path == current.lab.path
+    assert client.request("/api/settings", {**toggle, "value": None})[1]["values"]["lab_efficiency"] is False
+    assert session.read_settings() == settings
+    assert (old / "config.json").read_bytes() == original
+
+
+def test_efficiency_refuses_an_invalid_existing_output_cap_without_changing_settings(client):
+    session.write_settings({"tool_output_max_chars": 256})
+    status, data = client.request("/api/settings", {"key": "lab_efficiency", "value": True})
+    assert status == 409 and "tool_output_max_chars" in data["error"]
+    assert session.read_settings() == {"tool_output_max_chars": 256}
+
+
 def test_settings_are_changed_from_the_page_and_a_saved_key_is_never_sent_back(client):
     status, shown = client.request("/api/settings")
     assert status == 200

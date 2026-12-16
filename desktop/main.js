@@ -16,6 +16,7 @@ const ICON = path.join(__dirname, "build", "icon.png");
 const DOCK_ICON = path.join(__dirname, "build", "icon-mac.png");
 const metadata = require("./package.json");
 const LAB = metadata.freehandLab === true || !app.isPackaged && process.env.FREEHAND_LAB === "1";
+const COMPATIBLE = metadata.freehandCompatible === true;
 const DEVELOPMENT = LAB || !app.isPackaged || Boolean(metadata.freehandDevelopment);
 const SMOKE = process.env.FREEHAND_DESKTOP_SMOKE === "1";   // load the page, report, quit: for checking a build
 const recovery = require("./recovery");
@@ -30,7 +31,7 @@ let allowedOrigin = null;                             // updated whenever keepSe
 // An app started from the Finder or a launcher does not get the shell's PATH, so the usual install locations are
 // looked at too. FREEHAND_BIN names the command outright.
 function findFreehand() {
-  if (!LAB && process.env.FREEHAND_BIN) return process.env.FREEHAND_BIN;
+  if (!LAB && !COMPATIBLE && process.env.FREEHAND_BIN) return process.env.FREEHAND_BIN;
   if (!app.isPackaged) {
     const local = path.join(__dirname, "..", ".venv", process.platform === "win32" ? "Scripts" : "bin",
       process.platform === "win32" ? "freehand.exe" : "freehand");
@@ -38,7 +39,7 @@ function findFreehand() {
   }
   const bundled = path.join(process.resourcesPath || __dirname, "freehand", "freehand");
   try { fs.accessSync(bundled, fs.constants.X_OK); return bundled; } catch { /* development checkout */ }
-  if (LAB) return null;
+  if (LAB || COMPATIBLE) return null;
   const chosen = readState().cli;
   if (chosen) { try { fs.accessSync(chosen, fs.constants.X_OK); return chosen; } catch { /* moved */ } }
   const dirs = [...(process.env.PATH || "").split(path.delimiter), path.join(os.homedir(), ".local", "bin"),
@@ -325,23 +326,32 @@ ipcMain.on("attention", (event) => {                 // a turn ended while the p
 
 // A check of a build is an app of its own: with the app's folder it would find the open app's lock and quit at once,
 // reporting nothing, as if it had passed (and bring the open app's window forward).
-if (LAB) {
-  app.setName("FreeHand-Lab");
+function isSeparateProfile(dir) {
+  const canonical = (name) => fs.existsSync(name) ? fs.realpathSync(name)
+    : path.join(canonical(path.dirname(name)), path.basename(name));
   const appData = app.getPath("appData");
-  const profile = path.resolve(process.env.FREEHAND_LAB_PROFILE || path.join(appData, "FreeHand-Lab"));
-  const canonical = (dir) => fs.existsSync(dir) ? fs.realpathSync(dir)
-    : path.join(canonical(path.dirname(dir)), path.basename(dir));
-  const separate = [path.join(os.homedir(), ".freehand"), path.join(appData, "Freehand"),
+  return [path.join(os.homedir(), ".freehand"), path.join(appData, "Freehand"),
     path.join(appData, "freehand-desktop")].every((live) => {
-    const rel = path.relative(canonical(live), canonical(profile));
+    const rel = path.relative(canonical(live), canonical(dir));
     return rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
   });
-  if (!separate) throw new Error("FreeHand-Lab needs a separate Electron profile.");
+}
+if (LAB) {
+  app.setName("FreeHand-Lab");
+  const profile = path.resolve(process.env.FREEHAND_LAB_PROFILE || path.join(app.getPath("appData"), "FreeHand-Lab"));
+  const harness = path.join(profile, "harness");
+  if (![profile, harness].every(isSeparateProfile)) throw new Error("FreeHand-Lab needs a separate profile.");
   fs.mkdirSync(profile, { recursive: true, mode: 0o700 });
   app.setPath("userData", profile);
-  process.env.FREEHAND_HOME = path.join(profile, "harness");
+  process.env.FREEHAND_HOME = harness;
   process.env.FREEHAND_LAB = "1";
-} else if (SMOKE) app.setPath("userData", fs.mkdtempSync(path.join(os.tmpdir(), "freehand-smoke-")));
+  delete process.env.FREEHAND_LAB_TASK;
+} else if (SMOKE) {
+  if (COMPATIBLE && (!process.env.FREEHAND_HOME || !isSeparateProfile(path.resolve(process.env.FREEHAND_HOME)))) {
+    throw new Error("Set a separate FREEHAND_HOME for a compatible-build smoke test.");
+  }
+  app.setPath("userData", fs.mkdtempSync(path.join(os.tmpdir(), "freehand-smoke-")));
+}
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
@@ -418,13 +428,13 @@ async function launchWithRecovery() {
         await replayRecovery();
         createWindow(address + (readState().session || ""));
         keepServer(serviceBin);
-        if (!DEVELOPMENT && !SMOKE) setTimeout(() => checkUpdates(), 15000);
+        if (!DEVELOPMENT && !COMPATIBLE && !SMOKE) setTimeout(() => checkUpdates(), 15000);
         return;
       } catch (failure) { error = failure.message; }
     } else error = "The bundled CLI is missing. Reinstall Freehand, or choose an existing CLI for development.";
-    if (LAB) {
+    if (LAB || COMPATIBLE) {
       if (SMOKE) console.error(error);
-      else dialog.showErrorBox("FreeHand-Lab could not start", error);
+      else dialog.showErrorBox(`${app.name} could not start`, error);
       app.exit(1);
       return;
     }
@@ -475,6 +485,7 @@ ipcMain.handle("ack-ui-state", (event, changes) => {
 });
 let installedUpdates = null;
 async function checkUpdates() {
+  if (COMPATIBLE) return { message: "Official updates are disabled in this custom build." };
   if (DEVELOPMENT) return { message: "Updates are available in installed releases, not development builds." };
   if (!installedUpdates) {
     let packageType = process.env.APPIMAGE ? "AppImage" : "";
