@@ -1849,14 +1849,4 @@ dialog.settings .connections-panel .connection-model-row .wb-field input { width
   }
 }
 #lab-count span, .lab-part { white-space: nowrap; }
-.lab-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 4px clamp(12px, 3vw, 22px);
-  margin-top: 1px; }
-.lab-controls label { display: inline-flex; gap: 6px; align-items: center; white-space: nowrap; }
-.lab-controls select { field-sizing: content; min-height: 24px; padding: 2px 21px 2px 7px; border-radius: 5px;
-  border: 1px solid light-dark(var(--hair), #38383f); background-color: var(--raised);
-  background-position: right 5px center; color: light-dark(var(--ink), #e2e2e7); font-variant-numeric: inherit; }
-.lab-controls select:focus-visible { outline: 2px solid var(--violet); outline-offset: 2px; box-shadow: none; }
-@media (pointer: coarse) { .lab-controls select { min-height: 32px; } }
-@media (forced-colors: active) {
-  .lab-controls select { appearance: auto; background-image: none; padding-inline-end: 7px; }
-}
+.standards-report { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 55vh; overflow: auto; }

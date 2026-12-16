@@ -79,13 +79,22 @@ class Ledger:
                     data["target"] = initial_target(task)
 
     def configure(self, key: str, value: str) -> None:
-        choices = {"mode": MODES, "standards": REVIEWS, "spec": REVIEWS}
+        choices = {"mode": MODES, "spec": REVIEWS}
         if value not in choices.get(key, ()):
             raise ValueError("Invalid lab mode or review status.")
         with self.update() as data:
             if key == "mode" and value != "auto" and int(value) < sum(data["calls"].values()):
                 raise ValueError("The budget cannot be lower than the calls already used.")
             data[key] = value
+
+    def review(self, status: str, report: str, evidence: str | None = None) -> tuple[str, str]:
+        with self.update() as data:
+            if status == "passed" and sum(data["calls"].values()) >= self.limit(data):
+                status, report = "pending", "Task budget exhausted before Standards could approve completion."
+            data["standards"] = status
+            data["standards_report"] = report
+            data["standards_evidence"] = evidence
+        return status, report
 
     @staticmethod
     def limit(data: dict[str, Any]) -> int:
@@ -105,10 +114,13 @@ class Ledger:
             if used >= limit:
                 raise BudgetReached(f"Task call limit reached ({used}/{limit}). Work is not marked complete.")
             target = (data["target"] or TARGETS[0]) if data["mode"] == "auto" else limit
-            if purpose not in ("main", "delegated"):
+            if purpose == "standards":
+                if used + 1 >= limit:
+                    raise BudgetReached("Not enough calls to review without exhausting the task budget.")
+            elif purpose not in ("main", "delegated"):
                 if used >= target - RESERVE or used + 1 >= HARD_LIMIT - RESERVE:
                     raise BudgetReached("Auxiliary calls paused to reserve calls for review and tests.")
-            if data["mode"] == "auto" and used >= target:
+            if purpose != "standards" and data["mode"] == "auto" and used >= target:
                 data["target"] = next((n for n in TARGETS if n > used), HARD_LIMIT)
             data["calls"][purpose] = data["calls"].get(purpose, 0) + 1
             return used + 1

@@ -2688,10 +2688,13 @@ function drawLab(lab) {
   let warning = "";
   if (lab) {
     const target = lab.mode === "auto" ? lab.target : lab.limit;
-    const review = lab.standards === "passed" && lab.spec === "passed" ? "Review passed"
-      : [lab.standards, lab.spec].includes("changes needed") ? "Review needs changes" : "Review pending";
+    const { standards } = lab;
     $("lab-used").textContent = `${lab.used}/${lab.limit} calls`;
     $("lab-left").textContent = `${lab.remaining} left`;
+    const review = standards === "running" ? "Review running"
+      : [standards, lab.spec].includes("changes needed") ? "Review needs changes"
+        : standards === "not applicable" ? "Review not applicable"
+          : standards === "passed" && lab.spec === "passed" ? "Review passed" : "Review pending";
     $("lab-review").textContent = review;
     $("lab-usage").hidden = !lab.usage_reports;
     $("lab-no-usage").hidden = Boolean(lab.usage_reports);
@@ -2700,13 +2703,10 @@ function drawLab(lab) {
       $("lab-cached").textContent = lab.cached.toLocaleString();
       $("lab-output").textContent = lab.output.toLocaleString();
     }
-    for (const key of ["mode", "standards"]) {
-      const select = $(`lab-${key}`);
-      if (!select.disabled) select.value = lab[key];
-    }
+    if (lab.standards_report) warning = `Standards ${standards}.`;
     if (!lab.remaining) warning = "Call limit reached. Inspect the checkpoint; work is not marked complete.";
     else if (lab.remaining <= lab.reserve || (target && target - lab.used <= lab.reserve)) {
-      warning = "Review and test reserve: use the remaining calls for verification and a checkpoint.";
+      warning += `${warning ? " " : ""}Review and test reserve: use remaining calls for verification.`;
     }
   }
   if (alert.textContent !== warning) alert.textContent = warning;
@@ -2722,22 +2722,32 @@ async function updateLab(key, value) {
   }
 }
 
-for (const key of ["mode", "standards"]) {
-  const select = $(`lab-${key}`);
-  select.addEventListener("change", async () => {
-    select.disabled = true;
-    try {
-      await updateLab(key, select.value);
-    } finally {
-      select.disabled = false;
-      drawLab(view.state?.lab);
-    }
+async function chooseLabMode(id, current) {
+  const options = ["auto", "15", "30", "50", "60"].map(value => ({
+    value, label: value === "auto" ? "Auto" : `Manual · ${value}`, current: current === value,
+  }));
+  const value = await choose("Call budget", "Automatic by default. An override does not reset used calls.", options);
+  if (!value || view.session !== id) return;
+  await updateLab("mode", value);
+  drawLab(view.state?.lab);
+}
+
+function showStandardsReport() {
+  const report = view.state?.lab?.standards_report;
+  if (!report) return;
+  openDialog((box, done) => {
+    const close = el("button", "btn", "Close");
+    const text = el("pre", "standards-report", report);
+    text.tabIndex = 0;
+    box.setAttribute("aria-label", "Standards report");
+    close.addEventListener("click", () => done());
+    box.append(el("h2", "", "Standards report"), text, close);
   });
 }
 
 async function reviewSpec(id, current) {
-  const options = Array.from($("lab-standards").options, ({ value, label }) => ({
-    value, label, current: value === current,
+  const options = ["Pending", "Passed", "Changes needed"].map((label) => ({
+    label, value: label.toLowerCase(), current: label.toLowerCase() === current,
   }));
   const value = await choose("Spec review", "Review status is recorded by you.", options);
   if (!value || view.session !== id) return;
@@ -6393,7 +6403,11 @@ $("more").addEventListener("click", () => {
     ["Go back to an earlier message", () => pickRewind()],
     ["Look inside the model's context", () => showContext()],
     ["Copy the last reply", () => copyLast()],
-    ...(st.lab ? [["Spec review…", () => reviewSpec(view.session, st.lab.spec)]] : []),
+    ...(st.lab ? [
+      ["Call budget…", () => chooseLabMode(view.session, st.lab.mode)],
+      ["Spec review…", () => reviewSpec(view.session, st.lab.spec)],
+      ...(st.lab.standards_report ? [["Standards report…", () => showStandardsReport()]] : []),
+    ] : []),
     "-",
     ["Copy working directory", () => copy(view.state.cwd, "working directory copied")],
     "-",

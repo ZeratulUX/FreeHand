@@ -223,52 +223,53 @@ def test_lab_browser_live_counter_and_manual_limit(tmp_path, isolated_home, chro
         chrome_page.wait_for("view.state && !view.state.busy")
         text = "id => document.getElementById(id).innerText.replace(/\\s+/g, ' ').trim()"
         chrome_page.wait_for(f"({text})('lab-tokens').includes('100 new input · 900 cached')")
-        for key, value in (("mode", "30"), ("standards", "passed")):
-            chrome_page.eval(f"""(() => {{const select = document.querySelector('#lab-{key}');
-                select.value = {json.dumps(value)}; select.dispatchEvent(new Event('change'));}})()""")
-            chrome_page.wait_for(f"view.state.lab.{key} === {json.dumps(value)}")
-        assert chrome_page.eval("document.querySelector('#lab-review').textContent") == "Review pending"
-        for status, review in (("Passed", "Review passed"), ("Changes needed", "Review needs changes"),
-                               ("Pending", "Review pending")):
+        chrome_page.eval("document.querySelector('#more').click()")
+        for action in ("More actions…", "Call budget…"):
+            chrome_page.eval(f"[...document.querySelectorAll('.pop button')].find(b=>b.textContent==='{action}')"
+                             ".click()")
+        chrome_page.eval("[...document.querySelectorAll('dialog[open] .choices button')]"
+                         ".find(b=>b.textContent==='Manual · 30').click()")
+        chrome_page.wait_for("view.state.lab.mode === '30'")
+        assert not chrome_page.eval("Boolean(document.querySelector('#lab-budget select'))")
+        for status in ("Passed", "Changes needed", "Pending"):
             chrome_page.eval("document.querySelector('#more').click()")
             for action in ("More actions…", "Spec review…"):
                 chrome_page.eval(f"[...document.querySelectorAll('.pop button')].find(b=>b.textContent==='{action}')"
                                  ".click()")
             chrome_page.eval(f"[...document.querySelectorAll('dialog[open] .choices button')]"
                              f".find(b=>b.textContent==='{status}').click()")
-            chrome_page.wait_for(f"document.querySelector('#lab-review').textContent === '{review}'")
-        chrome_page.eval("""(() => {const select = document.querySelector('#lab-standards');
-            select.value = 'pending'; select.dispatchEvent(new Event('change'));})()""")
-        chrome_page.wait_for("view.state.lab.standards === 'pending'")
-        assert chrome_page.eval(f"({text})('lab-count')") == 'Efficiency · 1/30 calls · 29 left · Review pending'
+            chrome_page.wait_for(f"view.state.lab.spec === '{status.lower()}'")
+            assert chrome_page.eval("view.state.lab.standards") == "not applicable"
         for width in (1280, 390):
             chrome_page.set_viewport(width, 844)
             assert chrome_page.eval("""(() => {
               const rect = s => document.querySelector(s).getBoundingClientRect();
               const footer = document.querySelector('#lab-budget');
-              const [status, usage, controls] = footer.children;
               const x = rect('#input').left;
-              return footer.children.length === 3 && footer.scrollWidth === footer.clientWidth
+              return footer.children.length === 2 && footer.scrollWidth === footer.clientWidth
                 && rect('#lab-budget').right <= innerWidth
-                && [status, usage, controls].every(row => row.getBoundingClientRect().left === x)
-                && rect('#lab-mode').top === rect('#lab-standards').top
+                && [...footer.children].every(row => row.getBoundingClientRect().left === x)
+                && getComputedStyle(document.querySelector('#lab-count strong')).backgroundImage.includes('gradient')
                 && !document.querySelector('#hint').getClientRects().length;
             })()""")
-        chrome_page.eval("document.querySelector('#lab-mode').focus()")
-        _press(chrome_page, "Tab", 9)
-        assert chrome_page.eval("document.activeElement.id") == "lab-standards"
-        assert chrome_page.eval("getComputedStyle(document.activeElement).outlineWidth") == "2px"
+        chrome_page.set_viewport(1280, 844)
+        chrome_page.eval("document.querySelector('#more').click()")
+        for action in ("More actions…", "Standards report…"):
+            chrome_page.eval(f"[...document.querySelectorAll('.pop button')].find(b=>b.textContent==='{action}')"
+                             ".click()")
+        chrome_page.wait_for("document.querySelector('dialog[open]')?.innerText.includes('No usable Git baseline')")
+        _press(chrome_page, "Escape", 27)
         ledger_path, = (isolated_home / "lab-tasks").glob("*.json")
         ledger = efficiency.Ledger(ledger_path)
         for _ in range(28):
             ledger.dispatch("delegated")
         # Seed the temporary mock ledger so the last fake response brings usage to the B1 reference figures.
         ledger.account(111_012 + 660_263 - 2_001, 660_263 - 1_800, 14_195 - 100)
-        chrome_page.wait_for(f"({text})('lab-count') === 'Efficiency · 29/30 calls · 1 left · Review pending'")
+        chrome_page.wait_for(f"({text})('lab-count').includes('29/30 calls · 1 left')")
         _type(chrome_page, "Continue the mock task")
         _press(chrome_page, "Enter", 13)
-        chrome_page.wait_for(f"!view.state?.busy && ({text})('lab-count') === "
-                             "'Efficiency · 30/30 calls · 0 left · Review pending'")
+        chrome_page.wait_for(f"!view.state?.busy && ({text})('lab-count').includes('30/30 calls · 0 left')")
+        assert chrome_page.eval("view.state.lab.standards") == "pending"
         assert chrome_page.eval(f"({text})('lab-tokens')") == (
             "111,012 new input · 660,263 cached · 14,195 output tokens · provider-reported usage only"
         )
@@ -342,3 +343,50 @@ def test_normal_web_gui_can_opt_in_and_back_out(tmp_path, chrome_page):
                     proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+
+
+def test_browser_runs_standards_after_code_change_once(tmp_path, chrome_page):
+    from test_auto_standards import init_repo, verdict
+    project = tmp_path / "project"
+    project.mkdir()
+    init_repo(project)
+    fake = FakeResponses([
+        [call("bash", 1, command="printf 'VALUE = 2\\n' > values.py")],
+        [call("bash", 2, command=f"{sys.executable} -m pytest -q test_code.py")],
+        [say("Implemented and tested.")],
+        [verdict("passed")],
+        [say("No further changes.")],
+    ])
+    session.write_settings({"api_base": fake.url, "auth": "none", "session_titles": "off",
+                            "lab_efficiency": True})
+    session.set_trust(project, True)
+    proc = subprocess.Popen([sys.executable, "-m", "freehand", "web", "--json"], cwd=project,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        chrome_page.navigate(json.loads(proc.stdout.readline())["url"])
+        chrome_page.wait_for("Boolean(view.overview?.ready)")
+        _type(chrome_page, "Change the value and test it")
+        _press(chrome_page, "Enter", 13)
+        chrome_page.wait_for("!view.state?.busy && view.state?.lab?.standards === 'passed'")
+        assert chrome_page.eval("view.state.lab.calls.standards") == 1
+        assert chrome_page.eval("view.state.lab.used") == 4
+        assert chrome_page.eval("view.state.lab.spec") == "pending"
+        assert len(fake.requests) == 4
+        assert "exit 0, 1 passed" in chrome_page.eval("view.state.lab.standards_report")
+        assert chrome_page.eval("document.querySelector('#lab-budget').children.length") == 2
+        _type(chrome_page, "Explain the result, no edits")
+        _press(chrome_page, "Enter", 13)
+        chrome_page.wait_for("!view.state?.busy && view.state?.lab?.used === 5")
+        assert chrome_page.eval("view.state.lab.standards") == "passed"
+        assert chrome_page.eval("view.state.lab.calls.standards") == 1
+        assert len(fake.requests) == 5
+        assert not chrome_page.exceptions
+    finally:
+        fake.close()
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()

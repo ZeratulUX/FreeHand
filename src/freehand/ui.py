@@ -3364,7 +3364,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             message = usercommands.expand(workdir, message, project=trusted, taken=COMMANDS) or message
             # leaves the session idle, for the next message
             status, summary = agent.submit(message, on_cancel=stopped)
-            rc = 1 if status in ("error", "stopped_usage_limit", "stopped_lab_budget") else 0
+            rc = 1 if status in ("error", "stopped_usage_limit", "stopped_lab_budget", "stopped_standards") else 0
     except KeyboardInterrupt:
         if not tidied:
             stopped()

@@ -406,3 +406,22 @@ environment at each call.
 A repository cannot change Freehand's settings: a file in it could point requests (and your key) at another
 server, add a hook, or add an MCP server. What a repository can give the model is instructions
 (`AGENTS.md`) and skills, and only in a folder you trust.
+
+### Automatic Standards review in Task efficiency
+
+When Task efficiency is enabled, a primary turn that changes code in an existing Git workspace gets at most one
+read-only Standards inference, after the agent finishes and before FreeHand records completion. It uses the active
+model and the same task ledger. The call can use the review reserve, but cannot expand Auto's target or spend the
+last call at the configured limit. The B1 footer has only the two status and usage lines. The session menu contains the manual budget override,
+Spec review (user-controlled), and Standards report. The ledger remains automatic by default.
+
+The review is conservative. It compares tracked and non-ignored untracked files against the turn's starting Git
+commit, including changes committed during the turn. Repository rules come from baseline `AGENTS.md`,
+`CONTRIBUTING.md`, and `CODING_STANDARDS.md` in ancestor directories. The local Matt Pocock Code Review skill is
+used if available. Unchanged code, known prose/image types, and workspaces without an initial Git commit do not
+trigger inference; this is not a pass. Ambiguous dirty baselines, oversized diffs, and missing rules or test evidence
+can leave a changed task unresolved. The current test evidence adapter recognizes direct pytest commands run via
+FreeHand's bash tool and associates their exit status and test summary with the unchanged diff before and after the
+run. Other runners and compound commands are not proof for automatic approval. Valid citations and test receipts
+are prerequisites, not a guarantee of test coverage; evaluate the report before relying on it. A stopped or failed
+review does not approve the task. The review does not autonomously fix findings or retry.

@@ -54,6 +54,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import auth as _auth
     from . import providers as _providers
     from . import compaction as _compaction
+    from . import standards as _standards
     from . import efficiency as _efficiency
     from . import progress as _progress
     from . import shellenv as _shellenv
@@ -64,6 +65,7 @@ except ImportError:                    # run as a script (container mode): its o
     import auth as _auth  # noqa: E402
     import providers as _providers  # noqa: E402
     import compaction as _compaction  # noqa: E402
+    import standards as _standards  # noqa: E402
     import efficiency as _efficiency  # noqa: E402
     import progress as _progress  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
@@ -725,6 +727,8 @@ class Agent:
         self.lab_purpose = linked.get("purpose", "delegated" if inherited and not lab_path else lab_purpose)
         if source and not linked and lab_purpose not in ("title", "suggestion"):
             write_json(link, {"path": str(source.resolve()), "purpose": self.lab_purpose})
+        self._standards_evidence: _standards.Evidence | None = None
+        self._standards_sent: bool | None = None
         self._repetitions = _efficiency.Repetitions()
         self._compaction_retry_at = 0
         self.cfg: dict[str, Any] = dict(DEFAULT_CONFIG)
@@ -1380,7 +1384,12 @@ class Agent:
         `cache_points` the items sent with a prompt-cache breakpoint on their last block (Claude)."""
         if self.lab:
             self._check_cancel()
-            used = self.lab.dispatch("compaction" if self._compacting else self.lab_purpose)
+            if self._standards_sent is True:
+                raise _efficiency.BudgetReached("Standards is limited to one inference attempt per close.")
+            purpose = "standards" if self._standards_sent is False else self.lab_purpose
+            used = self.lab.dispatch("compaction" if self._compacting else purpose)
+            if purpose == "standards":
+                self._standards_sent = True
             if used == _efficiency.HARD_LIMIT - _efficiency.RESERVE:
                 self.lab_checkpoint("global review and test reserve")
         self._req = self.trace.request(body, key, self.meta["turn"], cache_points)
@@ -1427,7 +1436,8 @@ class Agent:
         self.context_est = None
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
         self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
-                     **({"purpose": "compaction"} if self._compacting else {}),
+                     **({"purpose": "compaction"} if self._compacting else
+                        {"purpose": "standards"} if self._standards_sent else {}),
                      status=resp.get("status"), input_tokens=inp, cached_tokens=cached,
                      cache_write_tokens=written,
                      output_tokens=out, reasoning_tokens=reasoning, cost_usd=round(cost, 6) if has_cost else None,
@@ -1576,6 +1586,8 @@ class Agent:
             blocked = self.pre_bash_hook(cmd)
             if blocked:
                 return f"bash: blocked by hook: {blocked}"
+        evidence = self._standards_evidence
+        fingerprint = evidence.test_start(cmd) if evidence else None
         t1 = now()
         shell = shutil.which("bash") or shutil.which("sh") or "bash"
         with open(outfile, "wb") as f:
@@ -1630,6 +1642,8 @@ class Agent:
         text = raw.decode("utf-8", errors="replace")
         prefix = f"$ {cmd}\n"
         text = text[len(prefix):] if text.startswith(prefix) else text
+        if evidence and fingerprint and evidence.test_start(cmd) == fingerprint:
+            evidence.test_end(fingerprint, cmd, rc if not killed else -1, text)
         self.meta["bash_calls"] += 1
         self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1), chars=len(text), output=str(outfile))
         limit = int(self.cfg.get("tool_output_max_chars") or 40000)
@@ -1716,7 +1730,7 @@ class Agent:
                 self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
             status, summary = self.run_turn(interactive=False)
             self.finish(status, summary)
-            return 1 if status in ("error", "stopped_usage_limit", "stopped_lab_budget") else 0
+            return 1 if status in ("error", "stopped_usage_limit", "stopped_lab_budget", "stopped_standards") else 0
 
     def add_user_context(self, text: str) -> None:
         """Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`).
@@ -1811,17 +1825,147 @@ class Agent:
         if self.lab and not interactive and self.meta["turn"] == 0:
             task = self.h / "task.md"
             self.lab.classify(task.read_text(encoding="utf-8") if task.exists() else "")
+        automatic = self.lab is not None and self.lab_purpose == "main"
+        previous = self.lab.read() if automatic else {}
+        baseline_error = None
         try:
+            if automatic:
+                try:
+                    self._standards_evidence = _standards.Evidence(Path(self.cfg.get("workdir") or "/app"))
+                except _standards.NoBaseline:
+                    pass
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    baseline_error = f"Could not capture a review baseline: {exc}"
+                if previous.get("standards_report") or previous.get("standards") == "passed":
+                    self.lab.review("pending", "Checking the workspace before accepting a Standards result.")
+            start_turn = self.meta["turn"]
             status, summary = self._run_turn(interactive)
             if self.lab and self.lab.snapshot()["remaining"] == 0:
                 raise _efficiency.BudgetReached("Task call limit reached; verify the checkpoint before closing work.")
+            if automatic:
+                if baseline_error and status in ("replied", "done"):
+                    self.lab.review("pending", baseline_error)
+                    status, summary = "stopped_standards", baseline_error
+                else:
+                    status, summary = self.close_standards(status, summary, previous, start_turn)
+            if interactive and status == "stopped_standards":
+                self.journal("turn_end", status=status, summary=summary)
             return status, summary
         except _efficiency.BudgetReached as exc:
+            if automatic:
+                self.lab.review("pending", f"Standards was not completed: {exc}")
             path = self.lab_checkpoint("call limit reached")
             summary = f"{exc} Work is not marked complete. Checkpoint: {path}"
             if interactive:
                 self.journal("turn_end", status="stopped_lab_budget", summary=summary)
             return "stopped_lab_budget", summary
+        except (Cancelled, KeyboardInterrupt):
+            if automatic:
+                self.lab.review("pending", "Task interrupted; Standards did not approve completion.")
+            raise
+        except Exception:
+            if automatic:
+                self.lab.review("pending", "Task failed before completion; Standards did not approve it.")
+            raise
+        finally:
+            self._standards_evidence = None
+
+    def close_standards(self, status: str, summary: str, previous: dict[str, Any],
+                        start_turn: int) -> tuple[str, str]:
+        self._check_cancel()
+        if status not in ("done", "replied"):
+            self.lab.review("pending", f"Task stopped ({status}); Standards did not approve completion.")
+            return status, summary
+        evidence = self._standards_evidence
+        evidence_id = None
+        try:
+            diff = evidence.diff() if evidence else None
+            if diff is not None:
+                evidence_id = f"{evidence.base}:{_standards.digest(diff)}"
+            if diff is not None and diff == evidence.before:
+                if diff and previous.get("standards_evidence") == evidence_id:
+                    verdict, _ = self.lab.review(previous["standards"], previous["standards_report"], evidence_id)
+                    if verdict in ("pending", "changes needed", "running"):
+                        return "stopped_standards", "Standards remains unresolved. See the Standards report."
+                elif diff:
+                    self.lab.review("pending", "Pre-existing workspace changes were not reviewed by this turn.")
+                    return "stopped_standards", "No verifiable Standards baseline. Work is not marked complete."
+                else:
+                    self.lab.review("not applicable", "No in-scope code change in this turn.")
+                return status, summary
+            if diff is None:
+                self.lab.review("not applicable", "No usable Git baseline. No code was reviewed.")
+                return status, summary
+            if evidence.before or not diff:
+                raise ValueError("The turn started with uncommitted code; its changes cannot be isolated safely.")
+            guides = evidence.guides(diff)
+            tests = evidence.test_results(diff)
+            if not guides:
+                raise ValueError("No supported repository standards guide at the baseline.")
+            if self.meta["turn"] - start_turn >= int(self.cfg.get("max_turns") or 10**9):
+                raise ValueError("No model turn remains for Standards.")
+            if self.cfg.get("max_cost_usd") and (not self.meta.get("cost_known", True)
+                    or self.meta["cost_usd"] >= float(self.cfg["max_cost_usd"])):
+                raise ValueError("Cost limit reached or spend is unknown.")
+            self.lab.review("running", "Reviewing the captured changes against repository standards.")
+            self.observe("model_call", turn=self.meta["turn"] + 1)
+            verdict, report = self.request_standards(evidence, diff, guides, tests)
+            self._check_cancel()
+            if evidence.diff() != diff:
+                raise ValueError("The workspace changed during Standards; the verdict was discarded.")
+            if self.cfg.get("max_cost_usd") and (not self.meta.get("cost_known", True)
+                    or self.meta["cost_usd"] >= float(self.cfg["max_cost_usd"])):
+                raise ValueError("Cost limit reached or spend is unknown after Standards.")
+            sources = ", ".join(guides)
+            test_log = "\n".join(f"{cmd}: {result}" for cmd, result in tests.items()) or "No supported test evidence."
+            report = f"Baseline: {evidence.base}\nGuides: {sources}\nTests:\n{test_log}\n\n{report}"
+        except (Cancelled, KeyboardInterrupt):
+            raise
+        except Exception as exc:  # A failed reviewer cannot accidentally complete the task.
+            verdict = "pending"
+            reason = str(exc) if isinstance(exc, (ValueError, _efficiency.BudgetReached)) else type(exc).__name__
+            report = f"Standards could not finish: {reason}"
+        verdict, report = self.lab.review(verdict, report, evidence_id)
+        self.journal("standards_review", status=verdict, report=report)
+        if verdict != "passed":
+            return "stopped_standards", f"Standards: {verdict}. Work is not marked complete. See the Standards report."
+        return status, summary + ("\n\nStandards review passed.\n\n" + report if status == "done" else "")
+
+    def request_standards(self, evidence: _standards.Evidence, diff: dict[str, str], guides: dict[str, str],
+                          tests: dict[str, str]) -> tuple[str, str]:
+        request = _compaction.SummaryRequest(self)
+        request.prompt = _standards.PROMPT
+        # Request overrides are not allowed to replace the isolated prompt, model or tool list.
+        request.cfg.update(request_extra={}, mid_turn_steering="off")
+        request.items = [self.provider.user([{"type": "input_text", "text": json.dumps({
+            "baseline": evidence.base, "diff": diff, "guides": guides, "tests": tests,
+            "skill": _standards.skill(_auth.home()),
+        }, ensure_ascii=False)}])]
+        last_context, context_est = self.meta["last_context_tokens"], self.context_est
+        observer = self.observer
+        try:
+            token, kind = self.credentials(False)
+            self._standards_sent = False
+            self._summary_request = request
+            self.observer = None  # The review is reported only after checking its evidence.
+            self.meta["turn"] += 1
+            resp = self._send_once(token, kind)
+            self.account(resp)
+            _, calls, reply = self.provider.digest(resp, False)
+            if (not self._standards_sent or resp.get("status") != "completed" or calls or resp.get("refusal")
+                    or resp.get("stop_reason") == "refusal"
+                    or any(p.get("type") == "refusal" for item in resp.get("output") or []
+                           for p in item.get("content") or [])):
+                raise ValueError("Reviewer response incomplete, refused or attempted tools.")
+            return _standards.validate(reply, diff, guides, tests)
+        finally:
+            if self._standards_sent is False:
+                self.meta["turn"] -= 1
+            self._summary_request = None
+            self._standards_sent = None
+            self.observer = observer
+            self.meta["last_context_tokens"], self.context_est = last_context, context_est
+            self.save_meta()
 
     def _run_turn(self, interactive: bool = False) -> tuple[str, str]:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
