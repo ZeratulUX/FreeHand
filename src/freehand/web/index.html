@@ -119,9 +119,13 @@
           <button id="send" class="round" type="submit" title="Send (Enter)"></button>
         </div>
       </form>
-      <details id="lab-budget" hidden>
-        <summary><span id="lab-count"></span></summary>
-        <p id="lab-tokens"></p>
+      <section id="lab-budget" aria-label="Efficiency and usage" hidden>
+        <p id="lab-count"><strong>Efficiency</strong> · <span id="lab-used"></span> ·
+          <span id="lab-left"></span> · <span id="lab-review"></span></p>
+        <p id="lab-tokens"><span id="lab-usage"><span class="lab-part"><b id="lab-new-input"></b> new input</span> ·
+            <span class="lab-part"><b id="lab-cached"></b> cached</span> ·
+            <span class="lab-part"><b id="lab-output"></b> output tokens</span></span><span id="lab-no-usage"
+            hidden>No token usage reported yet</span> · <span class="lab-part">provider-reported usage only</span></p>
         <div class="lab-controls">
           <label>Call budget <select id="lab-mode">
             <option value="auto">Auto</option>
@@ -134,14 +138,9 @@
             <option value="pending">Pending</option><option value="passed">Passed</option>
             <option value="changes needed">Changes needed</option>
           </select></label>
-          <label>Spec <select id="lab-spec">
-            <option value="pending">Pending</option><option value="passed">Passed</option>
-            <option value="changes needed">Changes needed</option>
-          </select></label>
         </div>
-        <p>Review status is recorded by you. This is not a ChatGPT plan quota.</p>
-      </details>
-      <p id="lab-alert" role="status" hidden></p>
+      </section>
+      <p id="lab-alert" class="sr" role="status"></p>
       <div id="hint"></div>
     </div>
   </main>

@@ -2688,17 +2688,19 @@ function drawLab(lab) {
   let warning = "";
   if (lab) {
     const target = lab.mode === "auto" ? lab.target : lab.limit;
-    const goal = lab.mode === "auto" && target ? ` · auto target ${target}` : "";
     const review = lab.standards === "passed" && lab.spec === "passed" ? "Review passed"
       : [lab.standards, lab.spec].includes("changes needed") ? "Review needs changes" : "Review pending";
-    $("lab-count").textContent = `Efficiency · ${lab.used}/${lab.limit} calls · `
-      + `${lab.remaining} left${goal} · ${review}`;
-    const numbers = lab.usage_reports
-      ? `${lab.new_input.toLocaleString()} new input · ${lab.cached.toLocaleString()} cached · `
-        + `${lab.output.toLocaleString()} output tokens`
-      : "No token usage reported yet";
-    $("lab-tokens").textContent = `${numbers} · provider-reported usage only`;
-    for (const key of ["mode", "standards", "spec"]) {
+    $("lab-used").textContent = `${lab.used}/${lab.limit} calls`;
+    $("lab-left").textContent = `${lab.remaining} left`;
+    $("lab-review").textContent = review;
+    $("lab-usage").hidden = !lab.usage_reports;
+    $("lab-no-usage").hidden = Boolean(lab.usage_reports);
+    if (lab.usage_reports) {
+      $("lab-new-input").textContent = lab.new_input.toLocaleString();
+      $("lab-cached").textContent = lab.cached.toLocaleString();
+      $("lab-output").textContent = lab.output.toLocaleString();
+    }
+    for (const key of ["mode", "standards"]) {
       const select = $(`lab-${key}`);
       if (!select.disabled) select.value = lab[key];
     }
@@ -2708,24 +2710,39 @@ function drawLab(lab) {
     }
   }
   if (alert.textContent !== warning) alert.textContent = warning;
-  alert.hidden = !warning;
 }
 
-for (const key of ["mode", "standards", "spec"]) {
+async function updateLab(key, value) {
+  const id = view.session;
+  try {
+    const { lab } = await api(at("lab"), { key, value });
+    if (view.session === id && view.state) view.state.lab = lab;
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+for (const key of ["mode", "standards"]) {
   const select = $(`lab-${key}`);
   select.addEventListener("change", async () => {
-    const id = view.session;
     select.disabled = true;
     try {
-      const { lab } = await api(at("lab"), { key, value: select.value });
-      if (view.session === id && view.state) view.state.lab = lab;
-    } catch (error) {
-      toast(error.message);
+      await updateLab(key, select.value);
     } finally {
       select.disabled = false;
       drawLab(view.state?.lab);
     }
   });
+}
+
+async function reviewSpec(id, current) {
+  const options = Array.from($("lab-standards").options, ({ value, label }) => ({
+    value, label, current: value === current,
+  }));
+  const value = await choose("Spec review", "Review status is recorded by you.", options);
+  if (!value || view.session !== id) return;
+  await updateLab("spec", value);
+  drawLab(view.state?.lab);
 }
 
 function setState(state) {
@@ -6376,6 +6393,7 @@ $("more").addEventListener("click", () => {
     ["Go back to an earlier message", () => pickRewind()],
     ["Look inside the model's context", () => showContext()],
     ["Copy the last reply", () => copyLast()],
+    ...(st.lab ? [["Spec review…", () => reviewSpec(view.session, st.lab.spec)]] : []),
     "-",
     ["Copy working directory", () => copy(view.state.cwd, "working directory copied")],
     "-",

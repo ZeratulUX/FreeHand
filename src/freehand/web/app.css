@@ -553,14 +553,15 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 @keyframes pulse { 50% { opacity: .35; } }
 
 /* ---- the composer ---- */
-#dock { position: relative; padding: 0 32px 18px; background: var(--bg); }
+#dock { --composer-inset: 16px; position: relative; padding: 0 32px 18px; background: var(--bg); }
 #dock > * { max-width: 760px; margin-left: auto; margin-right: auto; }
 #dock::before { content: ""; position: absolute; left: 0; right: 0; bottom: 100%; height: 22px; max-width: none;
                 background: linear-gradient(transparent, var(--bg)); pointer-events: none; }
 #notice { margin-bottom: 8px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--amber) 50%, var(--hair));
           color: var(--amber); background: var(--raised); border-radius: 10px; white-space: pre-wrap;
           font-size: 13px; }
-#composer { position: relative; background: var(--raised); border-radius: 16px; padding: 14px 10px 8px 16px;
+#composer { position: relative; background: var(--raised); border-radius: 16px;
+  padding: 14px 10px 8px var(--composer-inset);
   box-shadow: 0 3px 14px rgba(0, 0, 0, .035); border: 1px solid var(--hair); container-type: inline-size;
   transition: border-color .15s; }
 #composer:focus-within { border-color: var(--faint); }
@@ -1826,10 +1827,22 @@ dialog.settings .connections-panel .connection-model-row .wb-field input { width
   }
 }
 
-#lab-budget, #lab-alert { margin: 6px 0 0; padding: 0 8px; font-size: .8rem; }
-#lab-budget summary { cursor: pointer; font-variant-numeric: tabular-nums; }
-#lab-budget p { margin: 6px 0; }
-.lab-controls { display: flex; flex-wrap: wrap; gap: 6px 14px; }
-.lab-controls label { display: inline-flex; gap: 5px; align-items: center; }
-.lab-controls select { color: inherit; background: var(--bg); font: inherit; padding: 4px; }
-#lab-alert { font-weight: 600; }
+#lab-budget { display: grid; gap: 4px; padding: 9px calc(var(--composer-inset) + 1px) 0;
+  color: light-dark(var(--muted), #a1a1aa); font-size: 12px; line-height: 16px; font-kerning: normal;
+  font-variant-numeric: tabular-nums; }
+#lab-budget p { margin: 0; }
+#lab-budget:not([hidden]) ~ #hint { display: none; }
+#lab-count strong { color: var(--ink); font-weight: 600; }
+#lab-tokens b { color: light-dark(var(--soft), #c7c7cf); font-weight: 550; }
+#lab-count span, .lab-part { white-space: nowrap; }
+.lab-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 4px clamp(12px, 3vw, 22px);
+  margin-top: 1px; }
+.lab-controls label { display: inline-flex; gap: 6px; align-items: center; white-space: nowrap; }
+.lab-controls select { field-sizing: content; min-height: 24px; padding: 2px 21px 2px 7px; border-radius: 5px;
+  border: 1px solid light-dark(var(--hair), #38383f); background-color: var(--raised);
+  background-position: right 5px center; color: light-dark(var(--ink), #e2e2e7); font-variant-numeric: inherit; }
+.lab-controls select:focus-visible { outline: 2px solid var(--violet); outline-offset: 2px; box-shadow: none; }
+@media (pointer: coarse) { .lab-controls select { min-height: 32px; } }
+@media (forced-colors: active) {
+  .lab-controls select { appearance: auto; background-image: none; padding-inline-end: 7px; }
+}

@@ -204,9 +204,9 @@ def test_lab_browser_live_counter_and_manual_limit(tmp_path, isolated_home, chro
 
     def delayed(_):
         release.wait(15)
-        return [say("Mock reply")]
+        return [say("MOCK DATA — Offline B1 visual check")]
 
-    fake = FakeResponses([delayed, [say("At the limit")]])
+    fake = FakeResponses([delayed, [say("MOCK DATA — At the call limit")]])
     session.write_settings({"api_base": fake.url, "auth": "none", "session_titles": "off"})
     session.set_trust(tmp_path, True)
     proc = subprocess.Popen([sys.executable, "-m", "freehand", "web", "--json"], cwd=tmp_path,
@@ -218,25 +218,65 @@ def test_lab_browser_live_counter_and_manual_limit(tmp_path, isolated_home, chro
         _type(chrome_page, "A short mock task")
         _press(chrome_page, "Enter", 13)
         chrome_page.wait_for("view.state?.busy && document.querySelector('#lab-count').textContent.includes('1/60')")
+        chrome_page.wait_for("!document.querySelector('#lab-no-usage').hidden")
         release.set()
         chrome_page.wait_for("view.state && !view.state.busy")
-        chrome_page.eval("document.querySelector('#lab-budget').open = true")
-        chrome_page.wait_for("document.querySelector('#lab-tokens').textContent.includes('100 new input · 900 cached')")
-        for key, value in (("mode", "15"), ("standards", "passed"), ("spec", "changes needed")):
+        text = "id => document.getElementById(id).innerText.replace(/\\s+/g, ' ').trim()"
+        chrome_page.wait_for(f"({text})('lab-tokens').includes('100 new input · 900 cached')")
+        for key, value in (("mode", "30"), ("standards", "passed")):
             chrome_page.eval(f"""(() => {{const select = document.querySelector('#lab-{key}');
                 select.value = {json.dumps(value)}; select.dispatchEvent(new Event('change'));}})()""")
             chrome_page.wait_for(f"view.state.lab.{key} === {json.dumps(value)}")
+        assert chrome_page.eval("document.querySelector('#lab-review').textContent") == "Review pending"
+        for status, review in (("Passed", "Review passed"), ("Changes needed", "Review needs changes"),
+                               ("Pending", "Review pending")):
+            chrome_page.eval("document.querySelector('#more').click()")
+            for action in ("More actions…", "Spec review…"):
+                chrome_page.eval(f"[...document.querySelectorAll('.pop button')].find(b=>b.textContent==='{action}')"
+                                 ".click()")
+            chrome_page.eval(f"[...document.querySelectorAll('dialog[open] .choices button')]"
+                             f".find(b=>b.textContent==='{status}').click()")
+            chrome_page.wait_for(f"document.querySelector('#lab-review').textContent === '{review}'")
+        chrome_page.eval("""(() => {const select = document.querySelector('#lab-standards');
+            select.value = 'pending'; select.dispatchEvent(new Event('change'));})()""")
+        chrome_page.wait_for("view.state.lab.standards === 'pending'")
+        assert chrome_page.eval(f"({text})('lab-count')") == 'Efficiency · 1/30 calls · 29 left · Review pending'
+        for width in (1280, 390):
+            chrome_page.set_viewport(width, 844)
+            assert chrome_page.eval("""(() => {
+              const rect = s => document.querySelector(s).getBoundingClientRect();
+              const footer = document.querySelector('#lab-budget');
+              const [status, usage, controls] = footer.children;
+              const x = rect('#input').left;
+              return footer.children.length === 3 && footer.scrollWidth === footer.clientWidth
+                && rect('#lab-budget').right <= innerWidth
+                && [status, usage, controls].every(row => row.getBoundingClientRect().left === x)
+                && rect('#lab-mode').top === rect('#lab-standards').top
+                && !document.querySelector('#hint').getClientRects().length;
+            })()""")
+        chrome_page.eval("document.querySelector('#lab-mode').focus()")
+        _press(chrome_page, "Tab", 9)
+        assert chrome_page.eval("document.activeElement.id") == "lab-standards"
+        assert chrome_page.eval("getComputedStyle(document.activeElement).outlineWidth") == "2px"
         ledger_path, = (isolated_home / "lab-tasks").glob("*.json")
         ledger = efficiency.Ledger(ledger_path)
-        for _ in range(13):
+        for _ in range(28):
             ledger.dispatch("delegated")
-        chrome_page.wait_for("view.state.lab.used === 14 && !document.querySelector('#lab-alert').hidden")
-        chrome_page.set_viewport(390, 844)
-        assert chrome_page.eval("document.querySelector('#lab-budget').scrollWidth <= innerWidth")
-        _type(chrome_page, "Continue the task")
+        # Seed the temporary mock ledger so the last fake response brings usage to the B1 reference figures.
+        ledger.account(111_012 + 660_263 - 2_001, 660_263 - 1_800, 14_195 - 100)
+        chrome_page.wait_for(f"({text})('lab-count') === 'Efficiency · 29/30 calls · 1 left · Review pending'")
+        _type(chrome_page, "Continue the mock task")
         _press(chrome_page, "Enter", 13)
-        chrome_page.wait_for("!view.state?.busy && document.querySelector('#lab-count').textContent.includes('15/15')")
+        chrome_page.wait_for(f"!view.state?.busy && ({text})('lab-count') === "
+                             "'Efficiency · 30/30 calls · 0 left · Review pending'")
+        assert chrome_page.eval(f"({text})('lab-tokens')") == (
+            "111,012 new input · 660,263 cached · 14,195 output tokens · provider-reported usage only"
+        )
         assert "Call limit reached" in chrome_page.eval("document.querySelector('#lab-alert').textContent")
+        _type(chrome_page, "Try to exceed the mock budget")
+        _press(chrome_page, "Enter", 13)
+        chrome_page.wait_for("!view.state?.busy && document.querySelector('#log').innerText.includes("
+                             "'Task call limit reached (30/30).')")
         assert len(fake.requests) == 2
         assert not chrome_page.exceptions
     finally:
