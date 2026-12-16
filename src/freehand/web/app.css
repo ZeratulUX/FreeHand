@@ -1834,6 +1834,20 @@ dialog.settings .connections-panel .connection-model-row .wb-field input { width
 #lab-budget:not([hidden]) ~ #hint { display: none; }
 #lab-count strong { color: var(--ink); font-weight: 600; }
 #lab-tokens b { color: light-dark(var(--soft), #c7c7cf); font-weight: 550; }
+/* Brand spectrum, adjusted for readable small text in either theme. */
+@supports (background-clip: text) {
+  #lab-count strong, #lab-tokens b {
+    background-image: linear-gradient(90deg,
+      light-dark(#995006, #ffc42e), light-dark(#b32853, #ff6f9f),
+      light-dark(#6b3ff2, #a48bff), light-dark(#2457b5, #79a5ff),
+      light-dark(#006d87, #22c3f3));
+    background-clip: text;
+    color: transparent;
+  }
+  @media (forced-colors: active) {
+    #lab-count strong, #lab-tokens b { background-image: none; color: CanvasText; }
+  }
+}
 #lab-count span, .lab-part { white-space: nowrap; }
 .lab-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 4px clamp(12px, 3vw, 22px);
   margin-top: 1px; }
