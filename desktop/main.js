@@ -14,7 +14,9 @@ const path = require("node:path");
 const ICON = path.join(__dirname, "build", "icon.png");
 // macOS draws an icon as it is given, so the Dock's has the margin every Mac icon has; the full one would look large
 const DOCK_ICON = path.join(__dirname, "build", "icon-mac.png");
-const DEVELOPMENT = !app.isPackaged || Boolean(require("./package.json").freehandDevelopment);
+const metadata = require("./package.json");
+const LAB = metadata.freehandLab === true || !app.isPackaged && process.env.FREEHAND_LAB === "1";
+const DEVELOPMENT = LAB || !app.isPackaged || Boolean(metadata.freehandDevelopment);
 const SMOKE = process.env.FREEHAND_DESKTOP_SMOKE === "1";   // load the page, report, quit: for checking a build
 const recovery = require("./recovery");
 const { createNotices } = require("./notice");
@@ -28,7 +30,7 @@ let allowedOrigin = null;                             // updated whenever keepSe
 // An app started from the Finder or a launcher does not get the shell's PATH, so the usual install locations are
 // looked at too. FREEHAND_BIN names the command outright.
 function findFreehand() {
-  if (process.env.FREEHAND_BIN) return process.env.FREEHAND_BIN;
+  if (!LAB && process.env.FREEHAND_BIN) return process.env.FREEHAND_BIN;
   if (!app.isPackaged) {
     const local = path.join(__dirname, "..", ".venv", process.platform === "win32" ? "Scripts" : "bin",
       process.platform === "win32" ? "freehand.exe" : "freehand");
@@ -36,6 +38,7 @@ function findFreehand() {
   }
   const bundled = path.join(process.resourcesPath || __dirname, "freehand", "freehand");
   try { fs.accessSync(bundled, fs.constants.X_OK); return bundled; } catch { /* development checkout */ }
+  if (LAB) return null;
   const chosen = readState().cli;
   if (chosen) { try { fs.accessSync(chosen, fs.constants.X_OK); return chosen; } catch { /* moved */ } }
   const dirs = [...(process.env.PATH || "").split(path.delimiter), path.join(os.homedir(), ".local", "bin"),
@@ -322,7 +325,23 @@ ipcMain.on("attention", (event) => {                 // a turn ended while the p
 
 // A check of a build is an app of its own: with the app's folder it would find the open app's lock and quit at once,
 // reporting nothing, as if it had passed (and bring the open app's window forward).
-if (SMOKE) app.setPath("userData", fs.mkdtempSync(path.join(os.tmpdir(), "freehand-smoke-")));
+if (LAB) {
+  app.setName("FreeHand-Lab");
+  const appData = app.getPath("appData");
+  const profile = path.resolve(process.env.FREEHAND_LAB_PROFILE || path.join(appData, "FreeHand-Lab"));
+  const canonical = (dir) => fs.existsSync(dir) ? fs.realpathSync(dir)
+    : path.join(canonical(path.dirname(dir)), path.basename(dir));
+  const separate = [path.join(os.homedir(), ".freehand"), path.join(appData, "Freehand"),
+    path.join(appData, "freehand-desktop")].every((live) => {
+    const rel = path.relative(canonical(live), canonical(profile));
+    return rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+  });
+  if (!separate) throw new Error("FreeHand-Lab needs a separate Electron profile.");
+  fs.mkdirSync(profile, { recursive: true, mode: 0o700 });
+  app.setPath("userData", profile);
+  process.env.FREEHAND_HOME = path.join(profile, "harness");
+  process.env.FREEHAND_LAB = "1";
+} else if (SMOKE) app.setPath("userData", fs.mkdtempSync(path.join(os.tmpdir(), "freehand-smoke-")));
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
@@ -403,6 +422,12 @@ async function launchWithRecovery() {
         return;
       } catch (failure) { error = failure.message; }
     } else error = "The bundled CLI is missing. Reinstall Freehand, or choose an existing CLI for development.";
+    if (LAB) {
+      if (SMOKE) console.error(error);
+      else dialog.showErrorBox("FreeHand-Lab could not start", error);
+      app.exit(1);
+      return;
+    }
     const answer = await dialog.showMessageBox({ type: "error", title: "Freehand recovery",
       message: "The local service could not start",
       detail: error + "\n\nConversations and credentials were not removed.",
@@ -452,7 +477,6 @@ let installedUpdates = null;
 async function checkUpdates() {
   if (DEVELOPMENT) return { message: "Updates are available in installed releases, not development builds." };
   if (!installedUpdates) {
-    const metadata = require("./package.json");
     let packageType = process.env.APPIMAGE ? "AppImage" : "";
     if (process.platform === "linux" && !packageType) {
       try { packageType = fs.readFileSync(path.join(process.resourcesPath, "package-type"), "utf8").trim(); }

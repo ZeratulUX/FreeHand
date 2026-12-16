@@ -11,6 +11,7 @@
     "start": "electron .",
     "smoke": "FREEHAND_DESKTOP_SMOKE=1 electron .",
     "app": "npm run bundle:cli && node scripts/dev-app.js",
+    "app:lab": "npm run bundle:cli && node scripts/dev-app.js --lab",
     "dist": "npm run bundle:cli && electron-builder",
     "bundle:cli": "sh scripts/bundle-cli.sh",
     "test:build-deps": "node ../tests/desktop_build_dependencies.js",
@@ -82,6 +83,8 @@
   },
   "author": "Microsoft Corporation",
   "overrides": {
+    "app-builder-lib": { "semver": "$semver" },
+    "electron-updater": { "semver": "$semver" },
     "minimatch@>=7 <11.0.1": "^11.0.10",
     "tar@<=8.0.1": "^8.0.5"
   },
