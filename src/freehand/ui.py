@@ -1991,7 +1991,7 @@ class Interactive:
             self.fresh = False
         t0 = time.time()
         try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False)
+            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, task_text=asked)
         except (Cancelled, KeyboardInterrupt):
             self.agent.tools_gate = None
             # what the person read of a stopped reply is what the model goes on from, as in the browser
@@ -3322,7 +3322,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             trusted = agent.cfg.get("project_instructions", True) is not False
             message = usercommands.expand(workdir, message, project=trusted, taken=COMMANDS) or message
             status, summary = agent.submit(message)       # leaves the session idle, for the next message
-            rc = 1 if status in ("error", "stopped_usage_limit") else 0
+            rc = 1 if status in ("error", "stopped_usage_limit", "stopped_lab_budget") else 0
     except KeyboardInterrupt:
         renderer.settle(finished=False)
         renderer.close_line()
@@ -3335,6 +3335,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     if json_out is not None:
         renderer.emit({"type": "result", "status": status, "summary": summary,
                        "session": str(session_dir), "model": agent.cfg.get("model"),
+                       **({"lab": agent.lab.snapshot()} if agent.lab else {}),
                        "usage": {k: meta.get(k) for k in ("model_calls", "tool_calls", "input_tokens", "cached_tokens",
                                                           "cache_write_tokens", "output_tokens", "cost_usd")}})
         return rc, ""

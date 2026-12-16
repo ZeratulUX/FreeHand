@@ -83,18 +83,20 @@ class Suggestions:
         if self.agent:
             self.agent.cancel()
 
-    def request(self, turn: str, cfg: dict[str, Any], entries: list[dict[str, Any]]) -> dict[str, Any]:
+    def request(self, turn: str, cfg: dict[str, Any], entries: list[dict[str, Any]], *,
+                lab_path: Path | None = None) -> dict[str, Any]:
         with self.lock:
             if self.saved.get("turn") == turn:
                 return dict(self.saved)
             self._cancel()
             self.save({"turn": turn, "status": "pending", "text": ""})
             stop = self.stop = threading.Event()
-            threading.Thread(target=self.work, args=(turn, dict(cfg), context(entries), stop),
+            threading.Thread(target=self.work, args=(turn, dict(cfg), context(entries), stop, lab_path),
                              name="freehand-suggestion", daemon=True).start()
             return dict(self.saved)
 
-    def work(self, turn: str, cfg: dict[str, Any], text: str, stop: threading.Event) -> None:
+    def work(self, turn: str, cfg: dict[str, Any], text: str, stop: threading.Event,
+             lab_path: Path | None = None) -> None:
         reply, status = "", "empty"
         timer = threading.Timer(TIMEOUT_S, lambda: self.expire(stop))
         timer.daemon = True
@@ -108,7 +110,7 @@ class Suggestions:
                            stream_idle_timeout_ms=TIMEOUT_S * 1000)
                 (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
                 (root / "prompt.md").write_text(PROMPT, encoding="utf-8")
-                agent = Agent(root)
+                agent = Agent(root, lab_path=lab_path, lab_purpose="suggestion")
                 agent.log_to_stderr = False
                 agent.start()
                 request = SummaryRequest(agent)
@@ -123,6 +125,8 @@ class Suggestions:
                 # One attempt outside the agent loop: no tools, hooks, retries or writes to the main transcript.
                 agent._summary_request = request
                 response = agent._send_once(token, kind)
+                if agent.lab:
+                    agent.account(response)
                 _, calls, result = agent.provider.digest(response, False)
                 if not calls and response.get("status") == "completed":
                     reply = clean(result)

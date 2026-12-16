@@ -1815,3 +1815,11 @@ dialog.settings .connections-panel .connection-model-row .wb-field input { width
     width: 0; flex: 1; min-width: 0;
   }
 }
+
+#lab-budget, #lab-alert { margin: 6px 0 0; padding: 0 8px; font-size: .8rem; }
+#lab-budget summary { cursor: pointer; font-variant-numeric: tabular-nums; }
+#lab-budget p { margin: 6px 0; }
+.lab-controls { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.lab-controls label { display: inline-flex; gap: 5px; align-items: center; }
+.lab-controls select { color: inherit; background: var(--bg); font: inherit; padding: 4px; }
+#lab-alert { font-weight: 600; }

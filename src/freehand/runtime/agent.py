@@ -54,6 +54,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import auth as _auth
     from . import providers as _providers
     from . import compaction as _compaction
+    from . import efficiency as _efficiency
     from . import progress as _progress
     from . import shellenv as _shellenv
     from . import calltrace as _trace
@@ -62,6 +63,7 @@ except ImportError:                    # run as a script (container mode): its o
     import auth as _auth  # noqa: E402
     import providers as _providers  # noqa: E402
     import compaction as _compaction  # noqa: E402
+    import efficiency as _efficiency  # noqa: E402
     import progress as _progress  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
     import calltrace as _trace  # noqa: E402
@@ -210,6 +212,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "workdir": "/app",
     "bash_timeout_s": 120,
     "tool_output_max_chars": 40000,
+    "lab_efficiency": False,
     "image_max_bytes": 4000000,
     "status_line": True,
     "max_turns": 1000,
@@ -702,13 +705,23 @@ class Agent:
     # Session metadata can retain an older version after an upgrade.
     user_agent = f"freehand/{VERSION}"
 
-    def __init__(self, root: Path = H) -> None:
+    def __init__(self, root: Path = H, *, lab_path: Path | None = None, lab_purpose: str = "main") -> None:
         self.h = root
         self.log_dir = root / "log"
         self.state_dir = root / ".state"
         self.out_dir = self.log_dir / "outputs"
         for d in (self.log_dir, self.state_dir, self.out_dir):
             d.mkdir(parents=True, exist_ok=True)
+        link = self.state_dir / "lab-link.json"
+        inherited = os.environ.get(_efficiency.LINK_ENV)
+        linked = read_json(link, {})
+        source = lab_path or (Path(linked.get("path") or inherited) if linked or inherited else None)
+        self.lab = _efficiency.Ledger(source) if source else None
+        self.lab_purpose = linked.get("purpose", "delegated" if inherited and not lab_path else lab_purpose)
+        if source and not linked and lab_purpose not in ("title", "suggestion"):
+            write_json(link, {"path": str(source.resolve()), "purpose": self.lab_purpose})
+        self._repetitions = _efficiency.Repetitions()
+        self._compaction_retry_at = 0
         self.cfg: dict[str, Any] = dict(DEFAULT_CONFIG)
         self.prompt: str = ""
         self.items: list[dict[str, Any]] = []
@@ -899,6 +912,7 @@ class Agent:
             if not isinstance(data, dict):
                 raise ValueError("config.json must be a JSON object")
             _compaction.validate(data.get("compaction"))
+            _efficiency.validate_config(data, active=bool(self.lab))
             if "progress_updates" in data and type(data["progress_updates"]) is not bool:
                 raise ValueError("progress_updates must be true or false")
         except Exception as exc:  # noqa: BLE001
@@ -906,6 +920,16 @@ class Agent:
             return
         cfg = dict(DEFAULT_CONFIG)
         cfg.update(data)
+        if cfg["lab_efficiency"] or self.lab is not None:
+            if self.lab is None:
+                path = (self.h.parent.parent / "lab-tasks" / f"{self.h.name}.json" if self.h.parent.name == "sessions"
+                        else self.state_dir / "lab-task.json")
+                self.lab = _efficiency.Ledger(path)
+                write_json(self.state_dir / "lab-link.json", {"path": str(self.lab.path), "purpose": self.lab_purpose})
+            cfg["lab_efficiency"] = True
+            cfg["tool_output_max_chars"] = data.get("tool_output_max_chars", _efficiency.OUTPUT_CHARS)
+            # A server-side steer can create additional inference without a new local request boundary.
+            cfg["mid_turn_steering"] = "off"
         self.cfg = cfg
 
     def load_prompt(self) -> None:
@@ -1340,6 +1364,11 @@ class Agent:
     def sending(self, body: dict[str, Any], key: str, cache_points: list[int] | None = None) -> None:
         """Called by the provider with the request exactly as it is about to go out; `key` names its item list, and
         `cache_points` the items sent with a prompt-cache breakpoint on their last block (Claude)."""
+        if self.lab:
+            self._check_cancel()
+            used = self.lab.dispatch("compaction" if self._compacting else self.lab_purpose)
+            if used == _efficiency.HARD_LIMIT - _efficiency.RESERVE:
+                self.lab_checkpoint("global review and test reserve")
         self._req = self.trace.request(body, key, self.meta["turn"], cache_points)
 
     def _outcome(self, ok: bool, **fields: Any) -> None:
@@ -1352,6 +1381,8 @@ class Agent:
         cached = int(((u.get("input_tokens_details") or {}).get("cached_tokens")) or 0)
         written = int(((u.get("input_tokens_details") or {}).get("cache_write_tokens")) or 0)
         out = int(u.get("output_tokens") or 0)
+        if self.lab and any(k in u for k in ("input_tokens", "output_tokens")):
+            self.lab.account(inp, cached, out)
         reasoning = int(((u.get("output_tokens_details") or {}).get("reasoning_tokens")) or 0)
         priced = str(self.cfg.get("model"))
         pr = self.cfg.get("pricing_per_token") or PRICING.get(base_model(priced)) or cached_pricing(priced)
@@ -1397,16 +1428,31 @@ class Agent:
         # Off, compaction is still a last resort at the window's edge: a turn that overflows is lost anyway, and a
         # model that keeps its own context short never gets there. The person's start point is for opting in.
         limit = _compaction.threshold(self.cfg, opts if opts["enabled"] else {**opts, "threshold_tokens": None})
+        pinned = []
+        keep = opts["keep_recent_tokens"]
+        if self.lab:
+            usage = self.lab.snapshot()
+            target = (usage["target"] or _efficiency.TARGETS[0]) if usage["mode"] == "auto" else usage["limit"]
+            if target - usage["used"] <= _efficiency.RESERVE:
+                return False
+            limit, keep = _compaction.adaptive_budgets(self.cfg, opts, limit, before)
+            # Retain the initial instructions and task verbatim in the wire prefix.
+            first_user = next((i for i, item in enumerate(self.items) if _compaction.user_start(item)), -1)
+            pinned = self.items[:first_user + 1]
+            if not force and before < self._compaction_retry_at:
+                return False
         if not force and (limit is None or before <= limit):
             return False
-        prepared = _compaction.prepare(self.items, opts["keep_recent_tokens"])
+        prepared = _compaction.prepare(self.items[len(pinned):], keep)
         if prepared is None:
             return False
         self._check_cancel()
         original, original_cfg = self.items, self.cfg
         last_context, context_est = self.meta["last_context_tokens"], self.context_est
         original_sha = self.transcript_sha
-        reason = "overflow" if force else "threshold" if opts["enabled"] else "fallback"
+        reason = "overflow" if force else "adaptive" if self.lab else "threshold" if opts["enabled"] else "fallback"
+        if self.lab:
+            self._compaction_retry_at = before + max(2048, keep // 4)
         self.observe("compaction_start", tokens_before=before, reason=reason)
         summary = ""
         try:
@@ -1419,7 +1465,7 @@ class Agent:
             for messages, previous, split in tasks:
                 if not messages and not previous:
                     continue
-                content = _compaction.prompt(messages, self.provider, previous, split)
+                content = _compaction.prompt(messages, self.provider, previous, split, lab=bool(self.lab))
                 request.items = [self.provider.user([{"type": "input_text", "text": content}])]
                 cap = int(original_cfg.get("max_output_tokens") or 16384)
                 window = original_cfg.get("context_window")
@@ -1449,7 +1495,7 @@ class Agent:
             summary = "\n\n".join(parts)
         except Cancelled:
             raise
-        except (ModelError, _auth.NeedLogin, ValueError, OSError) as exc:
+        except (ModelError, _auth.NeedLogin, _efficiency.BudgetReached, ValueError, OSError) as exc:
             # Keep the error out of model context; the person's original history remains authoritative.
             error = self.failure_text(exc) if isinstance(exc, ModelError) else str(exc)
             self.compaction_event("compaction_failed", error=error)
@@ -1460,7 +1506,7 @@ class Agent:
             self.meta["last_context_tokens"], self.context_est = last_context, context_est
             self.save_meta()
         self._check_cancel()
-        replacement = [self.provider.user([{"type": "input_text", "text":
+        replacement = [*pinned, self.provider.user([{"type": "input_text", "text":
                                            _compaction.PREFIX + summary + _compaction.SUFFIX}]), *prepared["kept"]]
         if not summary or _compaction.estimate(replacement) >= _compaction.estimate(original):
             self.compaction_event("compaction_failed", error="the summary would not reduce the context")
@@ -1477,12 +1523,14 @@ class Agent:
         self.request_ends = []
         self.meta.pop("compaction_usage", None)
         self.context_est = _compaction.context_tokens(self)
+        if self.lab:
+            self._compaction_retry_at = self.context_est + max(2048, keep // 4)
         self.edited_pending = True
         self.save_transcript()
         self.save_meta()
         self.compaction_event("compaction", tokens_before=before, estimated_tokens_after=self.context_est,
                               old_items=len(original), new_items=len(replacement), archive=str(archive),
-                              reason=reason, fallback=not opts["enabled"])
+                              reason=reason, fallback=not (self.lab or opts["enabled"]))
         return True
 
     # ---- tools ------------------------------------------------------------------------------------------------------ #
@@ -1507,6 +1555,8 @@ class Agent:
         outfile = self.out_path(k)
         env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
         env["FREEHAND_SESSION"] = str(self.h)
+        if self.lab:
+            env[_efficiency.LINK_ENV] = str(self.lab.path)
         if self.pre_bash_hook:
             blocked = self.pre_bash_hook(cmd)
             if blocked:
@@ -1567,8 +1617,17 @@ class Agent:
         text = text[len(prefix):] if text.startswith(prefix) else text
         self.meta["bash_calls"] += 1
         self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1), chars=len(text), output=str(outfile))
-        shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
+        limit = int(self.cfg.get("tool_output_max_chars") or 40000)
+        shown = truncate_middle(text, limit, None if self.lab else str(outfile))
+        if self.lab and len(text) > limit:
+            # Keep the path near the exit footer so it also survives clipping in a later summary request.
+            shown += f"\n[full output: {outfile}]"
         tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
+        if self.lab and self._repetitions.observe(cmd, outfile, rc):
+            warning = "Identical command, output and exit code three times; will another run add evidence?"
+            self.journal("lab_repeat", message=warning, output=str(outfile))
+            self.observe("lab_warning", message=warning)
+            shown = (shown.rstrip("\n") + "\n" if shown else "") + "[harness] " + warning
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
 
     @contextlib.contextmanager
@@ -1637,7 +1696,7 @@ class Agent:
                 self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
             status, summary = self.run_turn(interactive=False)
             self.finish(status, summary)
-            return 1 if status in ("error", "stopped_usage_limit") else 0
+            return 1 if status in ("error", "stopped_usage_limit", "stopped_lab_budget") else 0
 
     def add_user_context(self, text: str) -> None:
         """Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`)."""
@@ -1647,7 +1706,7 @@ class Agent:
         self.save_transcript()
 
     def submit(self, text: str, images: list[dict[str, Any]] | None = None,
-               clear_cancel: bool = True) -> tuple[str, str]:
+               clear_cancel: bool = True, *, task_text: str | None = None) -> tuple[str, str]:
         """Interactive: add the person's message (and any images) and run one turn. Returns (status, summary or reply
         text)."""
         with self._session_lock():
@@ -1657,6 +1716,8 @@ class Agent:
             self.sync()
             self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
             self.flush_notes()
+            if self.lab:
+                self.lab.classify(text if task_text is None else task_text)
             self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
             self.journal("user", text=text, images=len(images or []))
             self.meta["status"] = "running"
@@ -1680,7 +1741,57 @@ class Agent:
         self.save_transcript()
         self.save_meta()
 
+    def lab_checkpoint(self, reason: str) -> Path:
+        self.save_transcript()
+        self.save_meta()
+        path = self.state_dir / "lab-checkpoint.json"
+        usage = self.lab.snapshot()
+        write_json(path, {"reason": reason, "budget": usage, "task_ledger": str(self.lab.path),
+                          "session": str(self.h), "workdir": self.cfg.get("workdir"),
+                          "transcript": str(self.h / "transcript.json"), "journal": str(self.log_dir / "journal.jsonl"),
+                          "outputs": str(self.out_dir), "turn": self.meta["turn"],
+                          "next": "Read the transcript, journal and test logs; verify pending reviews and tests. "
+                                  "Do not treat a budget stop as completion."})
+        if reason == "global review and test reserve":
+            shutil.copyfile(path, self.state_dir / "lab-checkpoint-55.json")
+        self.journal("lab_checkpoint", path=str(path), calls=usage["used"], reason=reason)
+        return path
+
+    def lab_guard(self) -> None:
+        if not self.lab:
+            return
+        usage = self.lab.snapshot()
+        if (usage["used"] >= _efficiency.HARD_LIMIT - _efficiency.RESERVE
+                and not (self.state_dir / "lab-checkpoint-55.json").exists()):
+            self.lab_checkpoint("global review and test reserve")
+        if not usage["remaining"]:
+            raise _efficiency.BudgetReached(f"Task call limit reached ({usage['used']}/{usage['limit']}).")
+        target = usage["limit"] if usage["mode"] != "auto" else usage["target"] or _efficiency.TARGETS[0]
+        marker = f"{usage['mode']}:{target}"
+        if usage["used"] >= target - _efficiency.RESERVE and self.meta.get("lab_reserve") != marker:
+            self.meta["lab_reserve"] = marker
+            path = self.lab_checkpoint("review and test reserve")
+            self.append_note(f"[harness] Task budget: {usage['used']}/{target} calls toward the current target; "
+                             f"maximum {usage['hard_limit']}. Reserve remaining work for separate Standards and Spec "
+                             f"reviews, grouped tests and a truthful handoff. Checkpoint: {path}")
+
     def run_turn(self, interactive: bool = False) -> tuple[str, str]:
+        if self.lab and not interactive and self.meta["turn"] == 0:
+            task = self.h / "task.md"
+            self.lab.classify(task.read_text(encoding="utf-8") if task.exists() else "")
+        try:
+            status, summary = self._run_turn(interactive)
+            if self.lab and self.lab.snapshot()["remaining"] == 0:
+                raise _efficiency.BudgetReached("Task call limit reached; verify the checkpoint before closing work.")
+            return status, summary
+        except _efficiency.BudgetReached as exc:
+            path = self.lab_checkpoint("call limit reached")
+            summary = f"{exc} Work is not marked complete. Checkpoint: {path}"
+            if interactive:
+                self.journal("turn_end", status="stopped_lab_budget", summary=summary)
+            return "stopped_lab_budget", summary
+
+    def _run_turn(self, interactive: bool = False) -> tuple[str, str]:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
@@ -1702,6 +1813,7 @@ class Agent:
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
                 self.journal("user", text=text, queued=True, images=len(images))
                 self.observe("delivered", text=text, images=images)
+            self.lab_guard()
             m["turn"] += 1
             if not overflow_compacted:
                 self.compact_context()
@@ -1714,7 +1826,8 @@ class Agent:
                     self.journal("progress_reminder", count=progress.sent)
                     self.save_transcript()
             self.observe("model_call", turn=m["turn"])
-            checkpoint = _compaction.usage_checkpoint(self) if _compaction.settings(self.cfg)["enabled"] else None
+            track_context = self.lab or _compaction.settings(self.cfg)["enabled"]
+            checkpoint = _compaction.usage_checkpoint(self) if track_context else None
             try:
                 resp = self.call_model()
             except ModelError as exc:
@@ -1845,7 +1958,7 @@ class Agent:
                 self.observe("tool_end", name=name, args=args, result=result)
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
-            if self.cfg.get("status_line", True):
+            if self.cfg.get("status_line", True) and not self.lab:
                 self.append_note(self.status_line())
             self.save_transcript()
             self.save_meta()

@@ -1256,6 +1256,8 @@ class Handler(BaseHTTPRequestHandler):
                 return {"state": c.state()}
             if action == "suggestion":
                 return c.suggest(str(data.get("turn") or ""), cancel=data.get("cancel") is True)
+            if action == "lab":
+                return {"lab": c.configure_lab(str(data.get("key")), str(data.get("value")))}
             if action == "config":
                 c.configure(str(data.get("key")), data.get("value"))
                 return {"state": c.state()}

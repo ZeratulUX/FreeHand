@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import uuid
 from typing import Any
 
 DEFAULTS = {"enabled": False, "threshold_tokens": None, "reserve_tokens": 16384, "keep_recent_tokens": 20000}
@@ -32,6 +33,9 @@ Only summarize information present in the input. Omit obsolete or redundant deta
 SPLIT_FORMAT = ("Summarize the beginning of this user task so the retained later messages can be understood. "
                 "Use headings: Original Request, Early Progress, Context Needed to Continue. "
                 "Preserve exact paths, decisions, constraints and pending work. Do not infer later messages.")
+EVIDENCE = ("Preserve verification evidence: group checks by command, record actual pass/fail results, gaps, and "
+            "pending review axes. Include references to full logs and checkpoints. Do not infer that unverified "
+            "work is complete.")
 
 
 class SummaryRequest:
@@ -44,6 +48,9 @@ class SummaryRequest:
         object.__setattr__(self, "prompt", SYSTEM)
         object.__setattr__(self, "tools", [])
         object.__setattr__(self, "request_ends", [])
+        if getattr(agent, "lab", None):
+            cache_id = uuid.uuid5(uuid.UUID(agent.meta["session_id"]), "freehand-lab-summary").hex
+            object.__setattr__(self, "meta", {**agent.meta, "session_id": cache_id})
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.agent, name)
@@ -102,6 +109,20 @@ def threshold(cfg: dict[str, Any], resolved: dict[str, Any]) -> int | None:
         limit = max(1, window - resolved["reserve_tokens"])
         return min(fixed, limit) if fixed is not None else limit
     return fixed
+
+
+def adaptive_budgets(cfg: dict[str, Any], opts: dict[str, Any], limit: int | None, used: int
+                     ) -> tuple[int | None, int]:
+    window = cfg.get("context_window")
+    keep = opts["keep_recent_tokens"]
+    if not isinstance(window, int) or window <= 0 or limit is None:
+        return limit, keep
+    # Leave room for an output and for the next tool batch, even on very wide context windows.
+    headroom = max(int(cfg.get("max_output_tokens") or 0), window // 4)
+    limit = min(limit, max(window // 2, window - headroom))
+    # Retain more native recent evidence on wider windows, without making small windows impossible to shrink.
+    keep = min(keep, max(512, min(window // 8, used // 3)))
+    return limit, keep
 
 
 def text(content: Any) -> str:
@@ -207,7 +228,7 @@ def prepare(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, Any] | N
             "prefix": items[turn_start:cut] if split else [], "kept": items[cut:]}
 
 
-def serialize(items: list[dict[str, Any]], provider: Any) -> str:
+def serialize(items: list[dict[str, Any]], provider: Any, *, lab: bool = False) -> str:
     # Conversion is only for the summary prompt. Never round-trip the retained native messages.
     if provider.name == "openai-chat":
         try:
@@ -232,7 +253,8 @@ def serialize(items: list[dict[str, Any]], provider: Any) -> str:
             output = item.get("output")
             output = output if isinstance(output, str) else text(output)
             if len(output) > 2000:
-                output = output[:2000] + f"\n[... {len(output) - 2000} more characters truncated]"
+                omitted = f"\n[... {len(output) - 2000} more characters truncated]"
+                output = output[:1000] + omitted + "\n" + output[-1000:] if lab else output[:2000] + omitted
             lines.append("[Tool result]: " + output)
         else:
             content = text(item.get("content"))
@@ -241,11 +263,12 @@ def serialize(items: list[dict[str, Any]], provider: Any) -> str:
     return "\n\n".join(lines)
 
 
-def prompt(items: list[dict[str, Any]], provider: Any, previous: str = "", split: bool = False) -> str:
-    result = "<conversation>\n" + serialize(items, provider) + "\n</conversation>\n\n"
+def prompt(items: list[dict[str, Any]], provider: Any, previous: str = "", split: bool = False,
+           *, lab: bool = False) -> str:
+    result = "<conversation>\n" + serialize(items, provider, lab=lab) + "\n</conversation>\n\n"
     if previous:
         result += "<previous-summary>\n" + previous + "\n</previous-summary>\n\n"
-    return result + (SPLIT_FORMAT if split else FORMAT)
+    return result + (SPLIT_FORMAT if split else FORMAT) + ("\n" + EVIDENCE if lab else "")
 
 
 def overflow(exc: Any) -> bool:

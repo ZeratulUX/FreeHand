@@ -1639,6 +1639,15 @@ function showEvent(ev) {
       clearSession();
       loadOverview().catch(() => {});
       break;
+    case "lab_usage":
+      if (!view.replaying && view.state) {
+        view.state.lab = ev.lab;
+        drawLab(ev.lab);
+      }
+      break;
+    case "lab_warning":
+      if (!view.replaying) toast(ev.message);
+      break;
     case "suggestion":
       if (!view.replaying) window.freehandSuggestions?.display(ev);
       break;
@@ -2582,8 +2591,54 @@ function setStopping(on) {
   view.state = { ...view.state, stopping: Boolean(on && view.state.busy) };
   drawStopping();
 }
+function drawLab(lab) {
+  $("lab-budget").hidden = !lab;
+  const alert = $("lab-alert");
+  let warning = "";
+  if (lab) {
+    const target = lab.mode === "auto" ? lab.target : lab.limit;
+    const goal = lab.mode === "auto" && target ? ` · auto target ${target}` : "";
+    const review = lab.standards === "passed" && lab.spec === "passed" ? "Review passed"
+      : [lab.standards, lab.spec].includes("changes needed") ? "Review needs changes" : "Review pending";
+    $("lab-count").textContent = `Lab · ${lab.used}/${lab.limit} calls · ${lab.remaining} left${goal} · ${review}`;
+    const numbers = lab.usage_reports
+      ? `${lab.new_input.toLocaleString()} new input · ${lab.cached.toLocaleString()} cached · `
+        + `${lab.output.toLocaleString()} output tokens`
+      : "No token usage reported yet";
+    $("lab-tokens").textContent = `${numbers} · provider-reported usage only`;
+    for (const key of ["mode", "standards", "spec"]) {
+      const select = $(`lab-${key}`);
+      if (!select.disabled) select.value = lab[key];
+    }
+    if (!lab.remaining) warning = "Call limit reached. Inspect the checkpoint; work is not marked complete.";
+    else if (lab.remaining <= lab.reserve || (target && target - lab.used <= lab.reserve)) {
+      warning = "Review and test reserve: use the remaining calls for verification and a checkpoint.";
+    }
+  }
+  if (alert.textContent !== warning) alert.textContent = warning;
+  alert.hidden = !warning;
+}
+
+for (const key of ["mode", "standards", "spec"]) {
+  const select = $(`lab-${key}`);
+  select.addEventListener("change", async () => {
+    const id = view.session;
+    select.disabled = true;
+    try {
+      const { lab } = await api(at("lab"), { key, value: select.value });
+      if (view.session === id && view.state) view.state.lab = lab;
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      select.disabled = false;
+      drawLab(view.state?.lab);
+    }
+  });
+}
+
 function setState(state) {
   view.state = state;
+  drawLab(state?.lab);
   if (syncModels() && state) prefetchModels();
   syncWaiting(state);
   queueMicrotask(() => dispatchEvent(new Event("freehand-state")));   // workspace tools follow the current session

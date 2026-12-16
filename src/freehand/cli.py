@@ -1192,6 +1192,13 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     raw = sys.argv[1:] if argv is None else list(argv)
+    if os.environ.get("FREEHAND_LAB") == "1":
+        home = os.environ.get("FREEHAND_HOME")
+        live = (Path.home() / ".freehand").resolve()
+        if not home or Path(home).resolve().is_relative_to(live):
+            print("FreeHand Lab requires a separate FREEHAND_HOME; the standard profile was not opened.",
+                  file=sys.stderr)
+            return 2
     if sys.platform == "win32" and not any(a in ("-h", "--help", "--version") for a in raw):
         print(
             "Freehand does not run natively on Windows yet (it requires POSIX bash).\n"

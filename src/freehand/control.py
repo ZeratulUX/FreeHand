@@ -310,6 +310,7 @@ class Controller:
                 "context_tokens": m.get("last_context_tokens") or 0, "context_window": cfg.get("context_window"),
                 "context_share": ui.context_share(self.agent), "cost": ui.cost_text(self.agent, long=False),
                 "model_calls": m.get("model_calls", 0),
+                "lab": self.agent.lab.snapshot() if self.agent.lab else None,
                 "since": self.asked_at if self.busy else self.elsewhere_since if self.elsewhere else None,
                 "steer": bool(hasattr(self.agent.provider, "steerable") and self.agent.provider.steerable(self.agent)),
                 "commands": m.get("bash_calls", 0), "items": len(self.agent.items),
@@ -340,7 +341,8 @@ class Controller:
                 return {"turn": turn, "status": "cancelled", "text": ""}
             if self.closed or self.busy or self.elsewhere or self.agent.cfg.get("next_question") is not True:
                 return {"turn": turn, "status": "disabled", "text": ""}
-            return self.suggestions.request(turn, self.agent.cfg, history(self.dir))
+            return self.suggestions.request(turn, self.agent.cfg, history(self.dir),
+                                            lab_path=self.agent.lab.path if self.agent.lab else None)
 
     def publish_suggestion(self, result: dict[str, Any]) -> None:
         with self.lock:
@@ -393,8 +395,14 @@ class Controller:
         """Follow another process's turn: when the journal grows while nothing runs here, the page gets the session
         again as it now is ("external"), with whether that turn still runs; once it ends, this agent takes up its
         transcript, so the next message here goes on from it."""
+        previous_lab = None
         while not self.closed:
             time.sleep(WATCH_EVERY_S)
+            if self.agent.lab:
+                lab = self.agent.lab.snapshot()
+                if lab != previous_lab:
+                    previous_lab = lab
+                    self.emit({"type": "lab_usage", "lab": lab})
             if self.busy:
                 continue
             size = self._journal_size()
@@ -425,6 +433,8 @@ class Controller:
         if kind == "model_call":
             self._said, self._said_at = "", len(self.agent.items)
             self.emit({"type": "model_call", "turn": data.get("turn")})
+        elif kind == "lab_warning":
+            self.emit({"type": kind, **data})
         elif kind == "stream":
             if self.retry:
                 self.emit({"type": "retry_end"})
@@ -594,7 +604,7 @@ class Controller:
 
     def name(self) -> None:
         """The session's name, from its first exchange, when the person has not given it one."""
-        title = session.auto_title(self.dir)
+        title = session.auto_title(self.dir, lab_path=self.agent.lab.path if self.agent.lab else None)
         if title:
             self.emit({"type": "title", "title": title})
 
@@ -689,7 +699,7 @@ class Controller:
         self.mcp_refresh = None
         t0 = time.time()
         try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False)
+            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, task_text=asked)
         except (Cancelled, KeyboardInterrupt):
             # The part of a reply on screen when it was stopped stays in the conversation, for the model too: what
             # the person read and answers is what the model goes on from. A call that had ended put its own there.
@@ -1039,8 +1049,10 @@ class Controller:
         session._atomic_write_json(d / "messages.json", kept)
         (d / ".state").mkdir(exist_ok=True)
         meta = {**self.agent.meta, "status": "idle", "finish_summary": None}
+        if self.agent.lab:
+            meta["session_id"] = uuid.uuid4().hex
         session._atomic_write_json(d / ".state" / "meta.json", meta)
-        copy = Agent(d)                                    # writes the transcript with its hash and last good copy
+        copy = Agent(d, lab_path=self.agent.lab.path if self.agent.lab else None)
         copy.log_to_stderr = False
         copy.start()
         copy.items = items
@@ -1084,6 +1096,15 @@ class Controller:
             r["tokens"] = round(tokens * r["chars"] / total) if tokens else round(r["chars"] / 4)
         return {"items": rows, "tokens": tokens, "window": self.agent.cfg.get("context_window"),
                 "path": str(self.dir / "transcript.json")}
+
+    def configure_lab(self, key: str, value: str) -> dict[str, Any]:
+        if not self.agent.lab:
+            raise ControlError("This session does not use the experimental budget.")
+        try:
+            self.agent.lab.configure(key, value)
+        except ValueError as exc:
+            raise ControlError(str(exc)) from None
+        return self.agent.lab.snapshot()
 
     def configure(self, key: str, value: Any) -> None:
         """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model

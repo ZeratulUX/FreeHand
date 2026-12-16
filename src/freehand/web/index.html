@@ -119,6 +119,29 @@
           <button id="send" class="round" type="submit" title="Send (Enter)"></button>
         </div>
       </form>
+      <details id="lab-budget" hidden>
+        <summary><span id="lab-count"></span></summary>
+        <p id="lab-tokens"></p>
+        <div class="lab-controls">
+          <label>Call budget <select id="lab-mode">
+            <option value="auto">Auto</option>
+            <option value="15">Manual · 15</option>
+            <option value="30">Manual · 30</option>
+            <option value="50">Manual · 50</option>
+            <option value="60">Manual · 60</option>
+          </select></label>
+          <label>Standards <select id="lab-standards">
+            <option value="pending">Pending</option><option value="passed">Passed</option>
+            <option value="changes needed">Changes needed</option>
+          </select></label>
+          <label>Spec <select id="lab-spec">
+            <option value="pending">Pending</option><option value="passed">Passed</option>
+            <option value="changes needed">Changes needed</option>
+          </select></label>
+        </div>
+        <p>Review status is recorded by you. This is not a ChatGPT plan quota.</p>
+      </details>
+      <p id="lab-alert" role="status" hidden></p>
       <div id="hint"></div>
     </div>
   </main>

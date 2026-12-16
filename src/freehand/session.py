@@ -22,7 +22,7 @@ except ImportError:
     fcntl = None  # type: ignore[assignment]
 
 from freehand import modelmetadata
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, efficiency, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
@@ -46,7 +46,7 @@ INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply wit
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
-                 "next_question", "send_reasoning",
+                 "next_question", "send_reasoning", "lab_efficiency", "tool_output_max_chars",
                  "context_window", "max_output_tokens", "model_options", "service_tier")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
@@ -177,6 +177,7 @@ def read_settings() -> dict[str, Any]:
     from freehand.runtime.compaction import validate
     try:
         validate(data.get("compaction"))
+        efficiency.validate_config(data, active=os.environ.get("FREEHAND_LAB") == "1")
     except ValueError as exc:
         raise SettingsError(f"{path}: {exc}") from None
     return data
@@ -550,6 +551,8 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
         config["api_base"] = prov.api_base
     same = bool(route) or (settings.get("provider") or providers.RESPONSES) == name
     config.update({k: v for k, v in settings.items() if k in USER_SETTINGS and (same or k not in PROVIDER_SETTINGS)})
+    if os.environ.get("FREEHAND_LAB") == "1":
+        config.setdefault("lab_efficiency", True)
     config.update(route or {})
     if interactive:
         config.update(max_turns=None, reasoning_summary="auto")   # no turn cap: the person can interrupt any time
@@ -730,6 +733,10 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     _atomic_write_json(new / "messages.json", messages)
     (new / ".state").mkdir(exist_ok=True)
     meta = {**meta, "status": "idle", "finish_summary": None}
+    link = d / ".state" / "lab-link.json"
+    if link.is_file():
+        shutil.copyfile(link, new / ".state" / link.name)
+        meta["session_id"] = uuid.uuid4().hex
     _atomic_write_json(new / ".state" / "meta.json", meta)
     copy = Agent(new)                               # writes the transcript with its hash and last good copy
     copy.log_to_stderr = False
@@ -786,7 +793,7 @@ def auto_titles() -> bool:
     return load_settings().get("session_titles", "auto") != "off"
 
 
-def auto_title(d: Path) -> str | None:
+def auto_title(d: Path, *, lab_path: Path | None = None) -> str | None:
     """Name a session after its first exchange, with one small call to its own model, and keep the name. Nothing is
     done when the person named it already, or when the call fails: the first line of their message stays the name.
     The model of the session never sees this call, and its tokens are not in the session's cost."""
@@ -809,13 +816,16 @@ def auto_title(d: Path) -> str | None:
                     "progress_updates": False})
         (h / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
         (h / "prompt.md").write_text(TITLE_PROMPT, encoding="utf-8")
-        agent = Agent(h)
+        agent = Agent(h, lab_path=lab_path, lab_purpose="title")
         agent.log_to_stderr = False
         try:
             agent.start()
             text = f"The person wrote:\n{asked[:2000]}" + (f"\n\nThe reply began:\n{said[:1000]}" if said else "")
             agent.items = [agent.provider.user([{"type": "input_text", "text": text}])]
-            _, calls, reply = agent.provider.digest(agent.call_model(), False)
+            response = agent.call_model()
+            if agent.lab:
+                agent.account(response)
+            _, calls, reply = agent.provider.digest(response, False)
         except Exception:  # noqa: BLE001  -- a name is a nicety: any failure leaves the session as it was
             return None
     title = clean_title(reply)
