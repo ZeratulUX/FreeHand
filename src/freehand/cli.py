@@ -26,6 +26,7 @@ KEY_SERVICES = {
     "openai": ("OpenAI", providers.RESPONSES, "OPENAI_API_KEY"),
     "anthropic": ("Anthropic", providers.ANTHROPIC, "ANTHROPIC_API_KEY"),
     "openrouter": ("OpenRouter", providers.CHAT, "OPENROUTER_API_KEY"),
+    "aimlapi": ("AI/ML API", providers.CHAT, "AIMLAPI_API_KEY"),
     "gemini": ("Google Gemini", providers.CHAT, "GEMINI_API_KEY"),
     "deepseek": ("DeepSeek", providers.CHAT, "DEEPSEEK_API_KEY"),
     "kimi": ("Moonshot Kimi", providers.CHAT, "MOONSHOT_API_KEY"),
@@ -392,7 +393,8 @@ def cmd_models(args: argparse.Namespace) -> int:
     prov = providers.get(name)
     mine = (settings.get("provider") or providers.RESPONSES) == name     # api_base and the key variable are its own
     base = str((gw or {}).get("api_base") or (mine and settings.get("api_base")) or prov.api_base)
-    env = str((gw or {}).get("api_key_env") or (mine and settings.get("api_key_env")) or prov.api_key_env)
+    env = str(providers.key_env({"api_base": base, "api_key_env": (gw or {}).get("api_key_env")
+                                 or (mine and settings.get("api_key_env"))}, prov) or "")
     if not base:
         print('This provider has no address of its own: set "api_base" in config.json.', file=sys.stderr)
         return 1

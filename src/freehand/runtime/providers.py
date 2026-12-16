@@ -40,10 +40,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 try:                                   # imported as freehand.runtime.providers
-    from . import auth as _auth
+    from . import auth as _auth, imagefiles
     from .calltrace import mark_cache_points
 except ImportError:                    # run as a script (container mode)
     import auth as _auth  # noqa: E402
+    import imagefiles  # noqa: E402
     from calltrace import mark_cache_points  # noqa: E402
 
 COPILOT = "copilot"
@@ -69,6 +70,10 @@ class StreamFailure(Exception):
 
 class StreamInterrupted(Exception):
     """The stream ended before its final event; the request did not succeed."""
+
+
+class StreamStalled(TimeoutError):
+    """The connection stayed alive on keep-alives, but no part of the reply came within the idle limit."""
 
 
 def iter_sse(lines: Any) -> Iterator[tuple[str | None, str]]:
@@ -168,21 +173,18 @@ def response_timeout(agent: Any) -> float:
     return max(0.001, float(300000 if value is None else value) / 1000)
 
 
-def image_mime(data: bytes) -> str:
-    """Supported image MIME sniffed from the leading bytes, or "" when the payload is not one.
+# A model can be quiet for minutes while the service shows it is alive: Claude thinking with the thinking text omitted
+# sends nothing but pings until the block is signed, and a long tool argument is held back until it is whole. So a
+# connection with keep-alives gets several times the silent one's limit, enough for any reply, but not forever.
+KEEPALIVE_GRACE = 4
 
-    The extension is not evidence: a .png that is an HTML error page, a truncated download or a placeholder will be
-    rejected by the API for the whole request, and because the part stays in the transcript every later turn (and every
-    crash resume) fails the same way. Sniffing keeps a bad file a tool error the model can see and work around."""
-    if data[:8] == b"\x89PNG\r\n\x1a\n":
-        return "image/png"
-    if data[:3] == b"\xff\xd8\xff":
-        return "image/jpeg"
-    if data[:6] in (b"GIF87a", b"GIF89a"):
-        return "image/gif"
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp"
-    return ""
+
+def stall_timeout(agent: Any) -> float:
+    """Seconds a stream may carry keep-alives without any part of the reply."""
+    return response_timeout(agent) * KEEPALIVE_GRACE
+
+
+image_mime = imagefiles.image_mime
 
 
 def _data_url(url: str) -> tuple[str, str] | None:
@@ -304,7 +306,7 @@ class Responses:
     def body(self, agent: Any, plan: bool) -> dict[str, Any]:
         cfg = agent.cfg
         items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
-                 for it in self.sendable(agent.items)]
+                 for it in self.sendable(imagefiles.outgoing(agent, self.name))]
         effort = cfg.get("reasoning_effort") or "medium"
         body: dict[str, Any] = {
             "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items, "tools": agent.tools,
@@ -412,14 +414,19 @@ class Responses:
             last: dict[str, Any] | None = None
             streaming = True                                  # a response of the chain is under way
             agent._resp = ws
+            watch = _StallWatch(tracker, stall_timeout(agent))     # recv_json answers pings without returning
             try:
                 agent._steer = steer                          # before the request: a message typed at once is not lost
                 ws.send_json(request)
+                watch.start()
                 while True:
                     try:
                         d = ws.recv_json()
                     except (ws_mod.Closed, OSError) as exc:
+                        if watch.fired:       # like a silent socket: a retry here, not the fallback to HTTP
+                            raise StreamInterrupted(f"the WebSocket stalled: {watch.error()}") from None
                         raise StreamInterrupted(f"the WebSocket closed before the response finished ({exc})") from None
+                    watch.data()
                     if not isinstance(d, dict):
                         continue
                     kind = str(d.get("type") or "")
@@ -470,6 +477,7 @@ class Responses:
                                 break
                             # else a steer is still to be answered, or its continuation is still to come
             finally:
+                watch.stop()
                 with lock:
                     state["open"] = False
                 agent._steer = None
@@ -538,6 +546,77 @@ class _SocketTracker:
         setter = getattr(self.agent, "_set_abort", None)
         if setter is not None:
             setter(None)
+
+
+_KEEPALIVE_DATA = re.compile(rb'data:\s*\{\s*"type"\s*:\s*"(?:ping|keepalive)"')
+
+
+class _StallWatch:
+    """The idle limit of a stream, counted in reply data rather than in bytes.
+
+    The socket timeout is reset by anything that arrives, and a service (or a proxy in front of it) that has stopped
+    producing a reply can go on sending keep-alives for hours: SSE comments, ping events, WebSocket pings. The call
+    then neither fails nor is retried, and the session waits until the person stops it. data() is called for what
+    belongs to the reply; once none has come for *limit* seconds (stall_timeout) the call's sockets are cut, and
+    what the blocked read then reports becomes the timeout a silent connection would have raised."""
+
+    def __init__(self, tracker: _SocketTracker, limit: float) -> None:
+        self._tracker, self._limit = tracker, limit
+        self._seen = time.monotonic()
+        self._lock = threading.Lock()
+        self._done = threading.Event()
+        self.fired = False
+
+    def data(self) -> None:
+        self._seen = time.monotonic()
+
+    def lines(self, lines: Any) -> Iterator[bytes]:
+        """The lines of an SSE body, counting as data the `data:` lines of everything but a ping or keepalive event."""
+        for raw in lines:
+            if raw.startswith(b"data:") and not _KEEPALIVE_DATA.match(raw):
+                self.data()
+            yield raw
+        self.ended()
+
+    def ended(self) -> None:
+        """The stream ended without an error: a socket cut here can read as a clean end of the body."""
+        if self.fired:
+            raise self.error()
+
+    def error(self) -> StreamStalled:
+        return StreamStalled(f"only keep-alives and no reply data for {self._limit:g} s")
+
+    def _run(self) -> None:
+        while True:
+            left = self._seen + self._limit - time.monotonic()
+            if left > 0:
+                if self._done.wait(left):
+                    return
+                continue
+            with self._lock:                     # not after the call is over: its sockets are no longer ours to cut
+                if self._done.is_set():
+                    return
+                self.fired = True
+            self._tracker.abort()
+            return
+
+    def start(self) -> _StallWatch:
+        self.data()
+        threading.Thread(target=self._run, name="stream-stall-watch", daemon=True).start()
+        return self
+
+    def stop(self) -> None:
+        with self._lock:
+            self._done.set()
+
+    def __enter__(self) -> _StallWatch:
+        return self.start()
+
+    def __exit__(self, _kind: Any, exc: Any, _tb: Any) -> None:
+        self.stop()
+        # A failure the service reported is kept; anything else after the cut is the cut itself.
+        if self.fired and isinstance(exc, Exception) and not isinstance(exc, (StreamFailure, HTTPStatusError)):
+            raise self.error() from None
 
 
 def _abortable_opener(tracker: _SocketTracker) -> urllib.request.OpenerDirector:
@@ -624,7 +703,8 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
                     ctype = resp.headers.get("Content-Type") or ""
                     if "event-stream" in ctype or (body.get("stream") and "json" not in ctype):
                         try:
-                            return read_stream(resp)
+                            with _StallWatch(tracker, stall_timeout(agent)) as watch:
+                                return read_stream(watch.lines(resp))
                         except StreamFailure as exc:
                             if exc.retry_after is None:
                                 exc.retry_after = _retry_after(resp.headers)
@@ -869,17 +949,22 @@ class Chat:
                                                   "parameters": t["parameters"]}} for t in specs]
 
     @staticmethod
-    def normalize_images(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Repair known image wrappers on send; the editable transcript keeps the original attachments."""
-        def image(block: Any) -> Any:
-            if not isinstance(block, dict) or block.get("type") not in ("image_url", "input_image", "image"):
+    def normalize_parts(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Repair known content-part wrappers on send; the editable transcript keeps the original attachments
+        and block names."""
+        def part(block: Any) -> Any:
+            if not isinstance(block, dict):
                 return block
-            kind = block["type"]
+            kind = block.get("type")
+            cache = {"cache_control": block["cache_control"]} if "cache_control" in block else {}
+            if kind in ("input_text", "output_text") and isinstance(block.get("text"), str):
+                return {"type": "text", "text": block["text"], **cache}
+            if kind not in ("image_url", "input_image", "image"):
+                return block
             raw = block.get("image_url")
             if (kind == "image_url" and isinstance(raw, dict)
                     and isinstance(raw.get("url"), str) and raw["url"]):
                 return block
-            cache = {"cache_control": block["cache_control"]} if "cache_control" in block else {}
             detail = block.get("detail")
             if kind == "image":
                 source = block.get("source")
@@ -899,9 +984,10 @@ class Chat:
                 if detail in ("auto", "low", "high"):
                     url["detail"] = detail
                 return {"type": "image_url", "image_url": url, **cache}
-            return {"type": "text", "text": "[harness] image not sent: missing or invalid image URL or source.", **cache}
+            return {"type": "text", "text": "[harness] image not sent: missing or invalid image URL or source.",
+                    **cache}
 
-        return [{**m, "content": [image(b) for b in m["content"]]} if isinstance(m.get("content"), list) else m
+        return [{**m, "content": [part(b) for b in m["content"]]} if isinstance(m.get("content"), list) else m
                 for m in items]
 
     def body(self, agent: Any) -> dict[str, Any]:
@@ -911,7 +997,7 @@ class Chat:
         mistral = host.endswith("mistral.ai") or slug.startswith(_MISTRAL_MODELS)
         id_map: dict[str, str] = {}
         messages: list[dict[str, Any]] = [{"role": "system", "content": agent.prompt}]
-        for it in self.normalize_images(agent.items):
+        for it in self.normalize_parts(imagefiles.outgoing(agent, self.name)):
             role = it.get("role")
             if role == "assistant":
                 m = dict(it) if send_reasoning else {
@@ -1367,23 +1453,11 @@ class Anthropic:
             raw = block.get("path")
             if not isinstance(raw, str) or not raw:
                 return unavailable("missing or invalid source and no local image path.")
-            if "\x00" in raw:
-                return unavailable("local image path contains a NUL byte.")
             try:
-                path = Path(raw).expanduser()
-                if not path.is_absolute():
-                    path = Path(workdir) / path
-                # Pipes and devices can block a model call indefinitely; only regular files are attachments.
-                if not path.is_file():
-                    return unavailable(f"{raw!r} does not exist or is not a regular file.")
-                with path.open("rb") as f:
-                    head = f.read(12)
-                    mime = image_mime(head)
-                    if not mime:
-                        return unavailable(f"{raw!r} is not a supported PNG, JPEG, GIF or WEBP image.")
-                    data = head + f.read()
+                data = imagefiles.local_data(raw, Path(workdir))
+                mime = image_mime(data)
             except (OSError, ValueError, RuntimeError) as exc:
-                return unavailable(f"could not read {raw!r}: {exc}")
+                return unavailable(str(exc))
             return {"type": "image", "source": {"type": "base64", "media_type": mime,
                                                "data": base64.b64encode(data).decode("ascii")}, **cache}
 
@@ -1405,7 +1479,7 @@ class Anthropic:
         model = cfg["model"]
         old = claude_name(model).startswith(NO_ADAPTIVE_THINKING)
         max_tokens = int(cfg.get("max_output_tokens") or (64000 if old else MAX_TOKENS))
-        messages = self.materialize_images(self.joined_results(self.sendable(agent.items)),
+        messages = self.materialize_images(self.joined_results(self.sendable(imagefiles.outgoing(agent, self.name))),
                                            cfg.get("workdir") or "/app")
         system = takes_system(model)
         # A system message must precede an assistant message or end the list. One that does not (the person's next
@@ -1438,8 +1512,9 @@ class Anthropic:
             raise HTTPStatusError(400, json.dumps({"error": {"message": "the Anthropic provider needs the anthropic "
                                                              "package: pip install anthropic"}})) from None
         if not token:
-            raise HTTPStatusError(401, json.dumps({"error": {"type": "authentication_error", "message":
-                                                             f"set {agent.cfg.get('api_key_env') or self.api_key_env}"}}))
+            env = key_env(agent.cfg, self)
+            need = f"set {env}" if env else 'name the variable that holds the key for this address ("api_key_env")'
+            raise HTTPStatusError(401, json.dumps({"error": {"type": "authentication_error", "message": need}}))
         client = anthropic_client(token, str(agent.cfg.get("api_base") or self.api_base),
                                   timeout=response_timeout(agent), google=agent.cfg.get("auth") == "google")
         params = self.params(agent)
@@ -1454,8 +1529,12 @@ class Anthropic:
                     agent._resp = stream
                     try:
                         kinds: dict[int, str] = {}
-                        for event in stream:
-                            self.relay(agent, event, kinds)
+                        # The SDK drops ping events and SSE comments, so only reply events reach this loop.
+                        with _StallWatch(tracker, stall_timeout(agent)) as watch:
+                            for event in stream:
+                                watch.data()
+                                self.relay(agent, event, kinds)
+                            watch.ended()
                         msg = stream.get_final_message()
                     finally:
                         agent._resp = None
@@ -1535,6 +1614,26 @@ class Copilot(Chat):
 
     def __init__(self) -> None:
         self.bridge = None
+        self._applied: tuple[Any, Any] | None = None
+        self._ceiling = 0
+
+    def apply_window(self, agent: Any) -> None:
+        cfg = agent.cfg
+        sample = agent.meta.get("copilot_window")
+        if not isinstance(sample, dict) or sample.get("model") != cfg.get("model"):
+            return
+        limit = sample.get("limit")
+        if type(limit) is not int or limit <= 0:
+            return
+        # A previous measurement must not become a permanent ceiling if the active tier changes.
+        if self._applied != (cfg["model"], cfg.get("context_window")):
+            configured = cfg.get("context_window")
+            try:
+                self._ceiling = int(configured) if not isinstance(configured, bool) else 0
+            except (TypeError, ValueError, OverflowError):
+                self._ceiling = 0
+        cfg["context_window"] = min(limit, self._ceiling) if self._ceiling > 0 else limit
+        self._applied = (cfg["model"], cfg["context_window"])
 
     def close(self) -> None:
         if self.bridge is not None:
@@ -1553,8 +1652,8 @@ class Copilot(Chat):
                                   "modes, request_extra and max_output_tokens are not supported.")
         if self.bridge is None:
             self.bridge = copilot.Bridge()
-        body = {"model": cfg["model"], "prompt": agent.prompt, "items": agent.items, "tools": agent.tools,
-                "effort": cfg.get("reasoning_effort")}
+        body = {"model": cfg["model"], "prompt": agent.prompt, "items": imagefiles.outgoing(agent, self.name),
+                "tools": agent.tools, "effort": cfg.get("reasoning_effort")}
         agent.sending(body, "items")
         agent._last_transport = "copilot-sdk"
         agent._resp = self.bridge
@@ -1564,8 +1663,13 @@ class Copilot(Chat):
                 agent._response_started = True
                 agent._on_stream(message["event"], message.get("data") or {})
         try:
-            return self.bridge.request("call", body, timeout=response_timeout(agent), notify=notify,
-                                       check=agent._check_cancel)
+            result = self.bridge.request("call", body, timeout=response_timeout(agent), notify=notify,
+                                         check=agent._check_cancel)
+            limit = result.get("_provider_context_window")
+            if type(limit) is int and limit > 0 and cfg.get("model") == body["model"]:
+                agent.meta["copilot_window"] = {"model": body["model"], "limit": limit}
+                self.apply_window(agent)
+            return result
         except copilot.CopilotError as exc:
             agent._check_cancel()
             raise HTTPStatusError(exc.status, str(exc)) from None
@@ -1616,6 +1720,9 @@ def _anthropic_parts(content: Any) -> list[dict[str, Any]]:
         elif t in ("input_image", "image_url"):
             raw_url = p.get("image_url")
             url = raw_url.get("url") if isinstance(raw_url, dict) else raw_url
+            if isinstance(url, str) and url.startswith(imagefiles.PREFIX):
+                out.append({"type": "image", "source": {"type": "url", "url": url}})
+                continue
             data = _data_url(str(url or ""))
             out.append({"type": "image", "source": {"type": "base64", "media_type": data[0], "data": data[1]}}
                        if data else {"type": "text", "text": _OTHER_URL_IMAGE})
@@ -1666,6 +1773,9 @@ def _responses_parts(blocks: list[Any]) -> list[dict[str, Any]]:
             out.append({"type": "input_text", "text": b["text"]})
         elif t == "image":
             src = b.get("source") or {}
+            if src.get("type") == "url" and str(src.get("url")).startswith(imagefiles.PREFIX):
+                out.append({"type": "input_image", "image_url": src["url"]})
+                continue
             out.append({"type": "input_image", "image_url": f"data:{src.get('media_type')};base64,{src.get('data')}"}
                        if src.get("type") == "base64" else {"type": "input_text", "text": _OTHER_URL_IMAGE})
         elif t == "image_url":
@@ -1793,6 +1903,17 @@ def get(name: str | None) -> Any:
         return PROVIDERS[name or RESPONSES]()
     except KeyError:
         raise ValueError(f"unknown provider {name!r}; choose one of {', '.join(PROVIDERS)}") from None
+
+
+def key_env(cfg: dict[str, Any], provider: Any) -> str | None:
+    """The variable that holds the API key of a session with this config. One the config names is used as named. The
+    provider's own (OPENAI_API_KEY, ANTHROPIC_API_KEY) stands in only at the provider's own address: that key is
+    that service's, and an address set for another service must name the key it is to be sent."""
+    named = cfg.get("api_key_env")
+    if named:
+        return str(named)
+    own = str(provider.api_base or "").rstrip("/")
+    return provider.api_key_env if own and str(cfg.get("api_base") or own).rstrip("/") == own else None
 
 
 def api_key(env_name: str | None) -> str | None:
