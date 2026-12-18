@@ -90,6 +90,9 @@ def test_all_branches_can_be_searched_and_main_selected(client, chrome_page, exi
         key(page, "Enter")
         page.wait_for("view.nextWorktree?.base === 'main' && !dialog.open")
         assert page.eval("freehandNewSession()") == {"worktree": {"branch": "freehand/from-main", "base": "main"}}
+        assert page.eval(f"document.querySelector({json.dumps(CHIP)}).getAttribute('aria-label')") == (
+            "Branch: New worktree · freehand/from-main"
+        )
         assert wb.git(cwd, "branch", "--show-current").strip() == "feature/000"
         open_picker(page)
         click(page, ".branch-before button")  # The Local action remains available after choosing a worktree.
@@ -120,7 +123,7 @@ def test_branch_picker_dismissal_search_reset_and_small_viewports(client, chrome
     key(page, "Tab", 8)
     assert page.eval("!document.querySelector('.pop')")
     open_picker(page)
-    page.set_viewport(390, 600)
+    page.set_viewport(320, 600)
     assert page.eval("!document.querySelector('.pop')")
     for existing in (True, False):
         if not existing:
@@ -155,4 +158,46 @@ def test_only_current_branch_still_offers_actions_and_localized_search(client, c
     click(page, ".branch-after button")
     page.wait_for("dialog.open")
     assert "新建分支" in page.eval("dialog.textContent")
+    assert not page.exceptions
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_branch_chip_keeps_its_identity_and_keyboard_focus_in_a_narrow_composer(client, chrome_page, theme):
+    cwd, page = client.hub.cwd, chrome_page
+    repo(cwd)
+    branch = "feature/a-long-branch-name-for-the-narrow-composer"
+    worktree = "feature/a-long-worktree-name-for-the-narrow-composer"
+    wb.git(cwd, "switch", "-c", branch)
+    status, data = client.request("/api/sessions", {"cwd": str(cwd), "worktree": {"branch": worktree}})
+    assert status == 200, data
+    page.set_viewport(320, 600)
+    for sid, name, suffix in ((wb.create(client), branch, ""), (data["id"], worktree, " · worktree")):
+        start(page, client, sid)
+        page.eval(f"applyTheme({json.dumps(theme)}); freehandPanels.refresh({{pr:false}})")
+        chip = f"document.querySelector({json.dumps(CHIP)})"
+        label = json.dumps(f"Branch: {name}{suffix}")
+        page.wait_for(f"{chip}.getAttribute('aria-label') === {label}")
+        assert page.eval(f"""(() => {{
+          const button = {chip}, style = getComputedStyle(button);
+          const name = button.querySelector('.branch-name'), kind = button.querySelector('.branch-kind');
+          const icons = [...button.querySelectorAll('.i')];
+          const violet = style.getPropertyValue('--violet').trim();
+          const expected = 'rgb(' + violet.slice(1).match(/../g).map(pair => parseInt(pair, 16)).join(', ') + ')';
+          return style.color === expected && icons.every(icon => getComputedStyle(icon).stroke === expected)
+            && name.clientWidth < name.scrollWidth
+            && (!kind || kind.getBoundingClientRect().right <= icons.at(-1).getBoundingClientRect().left);
+        }})()""")
+        assert page.eval(f"{chip}.textContent === {json.dumps(name + suffix)}")
+        assert page.eval(f"{chip}.getAttribute('aria-expanded') === 'false'")
+        page.eval("document.querySelector('#attach').focus()")
+        key(page, "Tab")
+        assert page.eval(f"""(() => {{
+          const button = {chip}, style = getComputedStyle(button);
+          return button.matches(':focus-visible') && style.outlineWidth === '2px' && style.outlineColor === style.color;
+        }})()""")
+        key(page, "Enter")
+        page.wait_for("document.activeElement.matches('.branches-menu input')")
+        assert page.eval(f"{chip}.getAttribute('aria-expanded') === 'true'")
+        key(page, "Escape")
+        assert page.eval(f"{chip}.matches(':focus-visible') && {chip}.getAttribute('aria-expanded') === 'false'")
     assert not page.exceptions

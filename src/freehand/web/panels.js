@@ -281,16 +281,22 @@
   // ---- the branch, under the message --------------------------------------------------------------------------------
   const branchChip = button("chip branch", "");
   branchChip.setAttribute("aria-haspopup", "dialog");
+  branchChip.setAttribute("aria-expanded", "false");
   $("attach").after(branchChip);
   function drawBranch() {
     const s = summary;
     const next = view.session ? null : view.nextWorktree;
     branchChip.hidden = !s?.repo || (!view.session && !view.cwd);
     if (branchChip.hidden) return;
-    const label = next ? `${tr("New worktree", "新工作树")} · ${next.branch}`
-      : `${s.branch || tr("detached", "游离 HEAD")}${s.worktree ? ` · ${tr("worktree", "工作树")}` : ""}`;
-    branchChip.replaceChildren(icon("gitbranch"), el("span", "", label), icon("down"));
-    branchChip.classList.toggle("worktree", Boolean(next || s.worktree));
+    const name = next?.branch || s.branch || tr("detached", "游离 HEAD");
+    const prefix = next ? `${tr("New worktree", "新工作树")} · ` : "";
+    const suffix = !next && s.worktree ? ` · ${tr("worktree", "工作树")}` : "";
+    const label = el("span", "branch-label");
+    if (prefix) label.append(el("span", "branch-kind", prefix));
+    label.append(el("span", "branch-name", name));
+    if (suffix) label.append(el("span", "branch-kind", suffix));
+    branchChip.replaceChildren(icon("gitbranch"), label, icon("down"));
+    branchChip.setAttribute("aria-label", `${tr("Branch", "分支")}: ${prefix}${name}${suffix}`);
     branchChip.title = next ? tr(`The conversation starts in a new folder on branch ${next.branch}, from `
       + `${next.base || s.branch}`, `会话将在新目录中开始，分支 ${next.branch}，基于 ${next.base || s.branch}`)
       : s.worktree ? tr(`A worktree of ${short(s.main)}`, `${short(s.main)} 的工作树`)

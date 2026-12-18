@@ -11,10 +11,13 @@
 .overview-hint { color: var(--faint); font-size: 11px; max-width: 100px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-#composer .bar .chip.branch { max-width: 46%; display: inline-flex; align-items: center; gap: 5px; }
-#composer .bar .chip.branch span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#composer .bar .chip.branch.worktree { color: var(--violet);
-  border-color: color-mix(in srgb, var(--violet) 40%, transparent); }
+#composer .bar .chip.branch { max-width: 46%; display: inline-flex; align-items: center; gap: 5px;
+  color: var(--violet); border-color: color-mix(in srgb, var(--violet) 40%, transparent); }
+#composer .bar .chip.branch:hover { border-color: var(--violet); }
+#composer .bar .chip.branch:focus-visible { outline-color: var(--violet); }
+#composer .bar .chip.branch .branch-label { display: flex; min-width: 0; white-space: nowrap; }
+#composer .bar .chip.branch .branch-name { overflow: hidden; text-overflow: ellipsis; }
+#composer .bar .chip.branch .branch-kind { flex: none; white-space: pre; }
 #composer .bar .chip.branch .i { width: 13px; height: 13px; flex: none; }
 
 /* The side panel's tabs, in its header where a title would be: one segmented control, as the window's own */
