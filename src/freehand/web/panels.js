@@ -295,6 +295,7 @@
     if (prefix) label.append(el("span", "branch-kind", prefix));
     label.append(el("span", "branch-name", name));
     if (suffix) label.append(el("span", "branch-kind", suffix));
+    branchChip.classList.toggle("has-worktree", Boolean(next || s.worktree));
     branchChip.replaceChildren(icon("gitbranch"), label, icon("down"));
     branchChip.setAttribute("aria-label", `${tr("Branch", "分支")}: ${prefix}${name}${suffix}`);
     branchChip.title = next ? tr(`The conversation starts in a new folder on branch ${next.branch}, from `

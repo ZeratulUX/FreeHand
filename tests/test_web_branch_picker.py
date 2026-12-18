@@ -170,24 +170,51 @@ def test_branch_chip_keeps_its_identity_and_keyboard_focus_in_a_narrow_composer(
     wb.git(cwd, "switch", "-c", branch)
     status, data = client.request("/api/sessions", {"cwd": str(cwd), "worktree": {"branch": worktree}})
     assert status == 200, data
+    pending = "feature/a-long-planned-branch-name-for-the-narrow-composer"
     page.set_viewport(320, 600)
-    for sid, name, suffix in ((wb.create(client), branch, ""), (data["id"], worktree, " · worktree")):
-        start(page, client, sid)
+    cases = ((wb.create(client), branch, "", ""), (data["id"], worktree, "", " · worktree"),
+             (None, pending, "New worktree · ", ""))
+    for sid, name, prefix, suffix in cases:
+        if sid is None:
+            page.eval(f"openFolder({json.dumps(str(cwd))})")
+            page.wait_for("!view.session && Boolean(view.cwd)")
+            page.eval("freehandPanels.refresh({pr:false})")
+            open_picker(page)
+            click(page, ".branch-before button:nth-of-type(2)")
+            page.wait_for("dialog.open")
+            page.eval("dialog.querySelector('input').select()")
+            page.call("Input.insertText", {"text": pending})
+            key(page, "Enter")
+            page.wait_for("!dialog.open && Boolean(view.nextWorktree)")
+            assert page.eval("freehandNewSession()") == {"worktree": {"branch": pending, "base": branch}}
+        else:
+            start(page, client, sid)
         page.eval(f"applyTheme({json.dumps(theme)}); freehandPanels.refresh({{pr:false}})")
         chip = f"document.querySelector({json.dumps(CHIP)})"
-        label = json.dumps(f"Branch: {name}{suffix}")
+        label = json.dumps(f"Branch: {prefix}{name}{suffix}")
         page.wait_for(f"{chip}.getAttribute('aria-label') === {label}")
-        assert page.eval(f"""(() => {{
+        layout = page.eval(f"""(() => {{
           const button = {chip}, style = getComputedStyle(button);
           const name = button.querySelector('.branch-name'), kind = button.querySelector('.branch-kind');
           const icons = [...button.querySelectorAll('.i')];
           const violet = style.getPropertyValue('--violet').trim();
           const expected = 'rgb(' + violet.slice(1).match(/../g).map(pair => parseInt(pair, 16)).join(', ') + ')';
-          return style.color === expected && icons.every(icon => getComputedStyle(icon).stroke === expected)
-            && name.clientWidth < name.scrollWidth
-            && (!kind || kind.getBoundingClientRect().right <= icons.at(-1).getBoundingClientRect().left);
+          const canvas = document.createElement('canvas').getContext('2d');
+          canvas.font = getComputedStyle(name).font;
+          const minWidth = canvas.measureText(name.textContent.slice(0, 4) + '…').width;
+          const chevron = icons.at(-1).getBoundingClientRect(), bounds = button.getBoundingClientRect();
+          const model = document.querySelector('#model');
+          return {{
+            violet: style.color === expected && icons.every(icon => getComputedStyle(icon).stroke === expected),
+            visiblePrefix: name.getBoundingClientRect().width >= minWidth,
+            truncated: name.clientWidth < name.scrollWidth,
+            noOverlap: name.getBoundingClientRect().right <= chevron.left
+              && (!kind || kind.getBoundingClientRect().right <= chevron.left) && chevron.right <= bounds.right,
+            beforeModel: !model.getClientRects().length || bounds.right <= model.getBoundingClientRect().left,
+          }};
         }})()""")
-        assert page.eval(f"{chip}.textContent === {json.dumps(name + suffix)}")
+        assert all(layout.values()), (theme, prefix + name + suffix, layout)
+        assert page.eval(f"{chip}.textContent === {json.dumps(prefix + name + suffix)}")
         assert page.eval(f"{chip}.getAttribute('aria-expanded') === 'false'")
         page.eval("document.querySelector('#attach').focus()")
         key(page, "Tab")

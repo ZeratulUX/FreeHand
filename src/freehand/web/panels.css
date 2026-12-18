@@ -19,6 +19,10 @@
 #composer .bar .chip.branch .branch-name { overflow: hidden; text-overflow: ellipsis; }
 #composer .bar .chip.branch .branch-kind { flex: none; white-space: pre; }
 #composer .bar .chip.branch .i { width: 13px; height: 13px; flex: none; }
+@container (max-width: 360px) {
+  /* Reserve space for the worktree label without losing the start of the branch name. */
+  #composer .bar .chip.branch.has-worktree { max-width: 70%; flex-shrink: 0; }
+}
 
 /* The side panel's tabs, in its header where a title would be: one segmented control, as the window's own */
 .drawer-tabs { display: inline-flex; gap: 0; padding: 2px; border-radius: 9px; background: var(--fill);
